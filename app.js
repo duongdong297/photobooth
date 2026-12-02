@@ -44,6 +44,8 @@ async function startCamera() {
   if (!stream) toast('No camera found. Tap ⚙️ in the top-right corner to open settings.')
 }
 
+addEventListener('beforeunload', () => { Camera.webcamProvider.disconnect() })
+
 // Parses every template and preloads their images into assets[templateId][src].
 async function loadTemplates() {
   templates = (await booth.listTemplates()).flatMap(t => {
@@ -212,7 +214,7 @@ async function saveSession({ shots, sheet }) {
 }
 
 // One countdown, one photo, one flash.
-async function shoot() {
+async function shoot(request = { sessionId: crypto.randomUUID(), shotId: crypto.randomUUID() }) {
   for (let n = settings.countdown; n > 0; n--) {
     $('#count').textContent = n
     if (n === 1) Camera.focus()
@@ -222,13 +224,16 @@ async function shoot() {
   const flash = () => { $('#flash').classList.remove('on'); void $('#flash').offsetWidth; $('#flash').classList.add('on') }
   // A camera the booth controls takes the photo itself. If it can't (busy, out of focus, gone), a frame of its live
   // view stands in, so the guest still gets a photo.
-  if (Camera.controlled()) {
+  const controlled = Camera.controlled()
+  if (controlled) {
     if (settings.noBlink) await AI.openEyes(grab)
     flash()
     const shot = await Camera.photo().catch(e => console.warn("The camera didn't take the photo:", e))
     if (shot) return shot
   }
-  const shot = settings.noBlink ? await AI.bestShot(grab) : grab()
+  const webcamShot = async () => (await Camera.webcamProvider.captureStill(request)).image
+  const takeFrame = controlled ? grab : webcamShot
+  const shot = settings.noBlink ? await AI.bestShot(takeFrame) : await takeFrame()
   flash()
   return shot
 }
@@ -240,10 +245,10 @@ async function startSession() {
   show('capture')
   frame(true)
   try {
-    const shots = []
+    const shots = [], sessionId = crypto.randomUUID()
     for (let i = 1; i <= template.shots; i++) {
       $('#status').textContent = template.shots > 1 ? tr('Photo {n} of {total}', { n: i, total: template.shots }) : ''
-      shots.push(await shoot())
+      shots.push(await shoot({ sessionId, shotId: `${sessionId}-${i}` }))
       if (i < template.shots) await sleep(settings.betweenShots * 1000)
     }
     current = { shots }

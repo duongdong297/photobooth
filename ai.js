@@ -41,8 +41,8 @@ const AI = (() => {
   // Grabs a few frames a moment apart and keeps the one with the fewest closed eyes. Without faces, the first frame wins.
   // ponytail: blink score only; add a sharpness tie-break if motion blur shows up in real booths.
   async function bestShot(grab, n = 3, gap = 120) {
-    const frames = [grab()]
-    while (frames.length < n) { await new Promise(r => setTimeout(r, gap)); frames.push(grab()) }
+    const frames = [await grab()]
+    while (frames.length < n) { await new Promise(r => setTimeout(r, gap)); frames.push(await grab()) }
     const closed = f => Math.max(f.shapes.eyeBlinkLeft || 0, f.shapes.eyeBlinkRight || 0)
     try {
       const found = []

@@ -194,3 +194,46 @@ for (const k of ['swapperFp16', 'swapperFp32', 'arcface']) assert.ok(main.includ
 assert.match(fs.readFileSync(path.join(__dirname, 'CHANGELOG.md'), 'utf8'), new RegExp(`^## \\[${require('./package.json').version.replaceAll('.', '\\.')}\\] - \\d{4}-\\d\\d-\\d\\d$`, 'm'), 'CHANGELOG.md has an entry for this version')
 
 console.log('ok')
+
+async function cameraTests() {
+  const { createWebcamProvider } = require('./webcam-provider.js')
+  const stopped = [], calls = []
+  const stream = n => ({ getTracks: () => [{ stop: () => stopped.push(n) }] })
+  const video = { videoWidth: 0, videoHeight: 0 }
+  const ctx = { setTransform(...args) { this.transform = args }, drawImage() {} }
+  const provider = createWebcamProvider({ mediaDevices: {
+    enumerateDevices: async () => [{ kind: 'audioinput' }, { kind: 'videoinput', deviceId: 'cam', label: 'Cam' }],
+    getUserMedia: async opts => { calls.push(opts); if (calls.length === 1) throw Error('missing'); return stream(calls.length) },
+  }, video, createCanvas: (width, height) => ({ width, height, getContext: () => ctx }), isMirrored: () => true })
+  assert.equal((await provider.listDevices())[0].id, 'cam')
+  await provider.connect('old')
+  assert.equal(calls.length, 2)
+  await assert.rejects(provider.captureStill({ shotId: '1' }), e => e.code === 'NOT_CONNECTED')
+  video.videoWidth = 640; video.videoHeight = 480
+  const result = await provider.captureStill({ shotId: '1' })
+  assert.equal(result.image.width, 640); assert.equal(result.shotId, '1'); assert.deepEqual(ctx.transform, [-1, 0, 0, 1, 640, 0])
+  await provider.connect(); await provider.disconnect(); assert.deepEqual(stopped, [2, 3])
+  const failed = createWebcamProvider({ mediaDevices: { getUserMedia: async () => { throw Error('no') } }, video, createCanvas: () => {}, isMirrored: () => false })
+  await assert.rejects(failed.connect('old'), e => e.code === 'NOT_CONNECTED')
+  let resolveFirst
+  const late = createWebcamProvider({ mediaDevices: { getUserMedia: () => new Promise(r => { resolveFirst = r }) }, video, createCanvas: () => {}, isMirrored: () => false })
+  const pending = late.connect(); await late.disconnect(); resolveFirst(stream('late'))
+  await assert.rejects(pending, e => e.code === 'CANCELLED'); assert.ok(stopped.includes('late'))
+  console.log('camera ok')
+}
+cameraTests().catch(e => { console.error(e); process.exitCode = 1 })
+
+async function mockCameraTests() {
+  const { createMockCameraProvider } = require('./test-fixtures/mock-camera.js')
+  const events = [], stream = {}, mock = createMockCameraProvider({ stream, createCanvas: () => ({ getContext: () => ({ fillRect() {} }) }) })
+  const unsubscribe = mock.subscribeStatus(s => events.push(s))
+  await assert.rejects(mock.captureStill({ shotId: 'x-1' }), e => e.code === 'NOT_CONNECTED')
+  assert.equal((await mock.listDevices())[0].capabilities.still, 'fixture')
+  await mock.connect(); assert.equal((await mock.startLiveView()).stream, stream)
+  mock.failShot = 2; await assert.rejects(mock.captureStill({ sessionId: 'x', shotId: 'x-2' }), e => e.code === 'TRANSFER_FAILED')
+  mock.failShot = null; assert.equal((await mock.captureStill({ sessionId: 'y', shotId: 'y-1' })).shotId, 'y-1')
+  await mock.stopLiveView(); await mock.disconnect(); unsubscribe()
+  assert.deepEqual(events, ['connecting', 'ready', 'capturing', 'error', 'capturing', 'ready', 'disconnected'])
+  console.log('mock camera ok')
+}
+mockCameraTests().catch(e => { console.error(e); process.exitCode = 1 })

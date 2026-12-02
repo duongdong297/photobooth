@@ -5,7 +5,7 @@
 // photos are the camera's own, full resolution and with its flash. If it goes away mid-event, the booth carries on with
 // the webcam until it's back.
 const Camera = (() => {
-  const SIZE = { width: { ideal: 3840 }, height: { ideal: 2160 } }
+  const webcamProvider = createWebcamProvider({ mediaDevices: navigator.mediaDevices, video, createCanvas: canvas, isMirrored: () => settings.mirror })
   const PIXELS = 3840 * 2160 // a camera photo is edited at up to 4K's size; the camera's file is saved as it is
   const live = document.createElement('canvas'), ctx = live.getContext('2d')
   let tether = null, lost = false, decoding = false, frameIn = null
@@ -31,14 +31,18 @@ const Camera = (() => {
     const t = setTimeout(() => rej(new Error('no picture from the camera')), 10000)
     frameIn = () => { clearTimeout(t); frameIn = null; res() }
   })
-  const webcam = id => navigator.mediaDevices.getUserMedia({ video: { ...SIZE, deviceId: id ? { exact: id } : undefined } })
-    .catch(() => navigator.mediaDevices.getUserMedia({ video: SIZE }))
-    .catch(() => null)
+  const webcam = async id => {
+    try {
+      await Camera.webcamProvider.connect(id)
+      return (await Camera.webcamProvider.startLiveView()).stream
+    } catch { return null }
+  }
 
   // The stream for camera id ('' for the default webcam). A controlled camera stays open while it's chosen, through
   // settings changes and while it's away.
   async function open(id) {
     if (id?.startsWith('tether:')) {
+      await Camera.webcamProvider.disconnect()
       if (tether !== id) {
         close()
         try {
@@ -72,10 +76,10 @@ const Camera = (() => {
   // Webcams the page can see, then the cameras the booth controls: [[id, label]]. The chosen controlled camera stays
   // in the list while it's unplugged, so opening the settings doesn't quietly switch the booth to a webcam.
   async function list() {
-    const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput')
+    const cams = await Camera.webcamProvider.listDevices()
     const mine = (await booth.camera.list()).map(c => [c.id, `${c.name} · controlled over USB`])
     if (settings.cameraId.startsWith('tether:') && !mine.some(([id]) => id === settings.cameraId)) mine.push([settings.cameraId, 'Controlled camera (not connected)'])
-    return [...cams.map((d, i) => [d.deviceId, d.label || `Camera ${i + 1}`]), ...mine]
+    return [...cams.map(d => [d.id, d.label]), ...mine]
   }
 
   const controlled = () => !!tether && !lost
@@ -133,5 +137,5 @@ const Camera = (() => {
   const props = () => (controlled() ? booth.camera.props().catch(() => null) : Promise.resolve(null))
   const setProp = (key, index) => booth.camera.set(key, index)
 
-  return { open, close, list, controlled, photo, focus, idle, info, props, setProp }
+  return { open, close, list, controlled, photo, focus, idle, info, props, setProp, webcamProvider }
 })()

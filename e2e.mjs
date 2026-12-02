@@ -8,6 +8,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import assert from 'node:assert'
+import { createHash } from 'node:crypto'
 import electron from 'electron'
 
 const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'booth-e2e-'))
@@ -53,7 +54,10 @@ process.env.BOOTH_CAMERA_TIMEOUT = '4000' // a stuck camera-helper is restarted 
 
 // BOOTH_APP runs a built app instead, fuses and all (e.g. "dist/mac-arm64/Open Photo Booth.app/Contents/MacOS/Open Photo Booth").
 const built = process.env.BOOTH_APP
-const proc = spawn(built || electron, [...(built ? [] : [import.meta.dirname]), `--user-data-dir=${profile}`, '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--use-mock-keychain', '--remote-debugging-port=9333'], { stdio: ['ignore', 'ignore', 'pipe'] })
+const fixtureDir = path.join(tmp, 'alpha-template'), printRecord = path.join(tmp, 'print.json')
+process.env.BOOTH_TEST_TEMPLATE = fixtureDir
+process.env.BOOTH_TEST_PRINT = printRecord
+const proc = spawn(built || electron, [...(built ? [] : [path.join(import.meta.dirname, 'test-fixtures/electron-main.js')]), `--user-data-dir=${profile}`, '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--use-mock-keychain', '--remote-debugging-port=9333'], { stdio: ['ignore', 'ignore', 'pipe'] })
 let errors = '', finished = false
 proc.stderr.on('data', d => { errors += d })
 proc.on('exit', code => {
@@ -103,6 +107,7 @@ const mod = process.platform === 'darwin' ? 4 : 2 // Cmd on macOS, Ctrl elsewher
 try {
   await cdp('Runtime.enable')
   await until('typeof Setup === "object"')
+  await evaluate('window.originalPrintCurrent = printCurrent')
   // The test portrait comes from here, not from the app's files: a built app doesn't have test/.
   await evaluate(`window.PORTRAIT = 'data:image/jpeg;base64,${(await fs.readFile(path.join(import.meta.dirname, 'test/portrait.jpg'))).toString('base64')}'`)
   // First launch: the setup guide, over the welcome screen, names the event, picks its layout and what guests can do.
@@ -128,6 +133,8 @@ try {
   await clean(); await shot('start.jpg')
   await evaluate(`booth.saveSettings({ ...settings, modeBoomerang: false }).then(s => { settings = s; return applySettings() })`)
   console.log('setup guide ok')
+  await evaluate(`settings.cameraId = 'missing-camera'; startCamera()`); await until('!!stream && video.videoWidth > 0')
+  await evaluate(`settings.cameraId = ''; startCamera()`); await until('!!stream && video.videoWidth > 0')
   await evaluate(`booth.saveSettings({ ...settings, outputDir: ${JSON.stringify(outDir)}, countdown: 1, betweenShots: 0, eventName: 'Anna & Ben', templateId: 'builtin:classic-strip' }).then(s => { settings = s; return applySettings() })`)
   await until('video.videoWidth > 0')
 
@@ -773,6 +780,61 @@ try {
     await evaluate(`show('attract'); Update.set({ state: 'latest' })`)
     console.log('updates ok')
   }
+
+  // The source harness intercepts only file selection and printing; import still uses the production IPC handler.
+  if (!built) {
+    await fs.mkdir(fixtureDir)
+    const xml = await fs.readFile(path.join(import.meta.dirname, 'templates/single/template.xml'), 'utf8')
+    await fs.writeFile(path.join(fixtureDir, 'template.xml'), xml.replace('</Elements>', '<Image Name="Alpha" ImagePath="overlay.png" Left="0" Top="0" Width="1800" Height="1200" ZIndex="20" /></Elements>'))
+    const png = await evaluate(`(() => { const c = canvas(2, 1), x = c.getContext('2d'); x.fillStyle = 'rgba(255,0,0,0.5)'; x.fillRect(0, 0, 1, 1); return c.toDataURL('image/png') })()`)
+    await fs.writeFile(path.join(fixtureDir, 'overlay.png'), Buffer.from(png.split(',')[1], 'base64'))
+    await evaluate(`document.querySelector('dialog[open]')?.close(); show('attract'); openSettings()`)
+    await until(`document.querySelector('#settings').open`)
+    await evaluate(`document.querySelector('#import').click()`)
+    await until(`templates.some(t => t.id === 'user:alpha-template') && form.templateId.value === 'user:alpha-template'`)
+    assert.deepEqual(await fs.readFile(path.join(profile, 'templates/alpha-template/overlay.png')), await fs.readFile(path.join(fixtureDir, 'overlay.png')))
+    assert.deepEqual(await evaluate(`(() => { const img = assets['user:alpha-template']['overlay.png']; const c = canvas(2, 1), x = c.getContext('2d'); x.drawImage(img, 0, 0); return [...x.getImageData(0, 0, 2, 1).data] })()`), [255, 0, 0, 128, 0, 0, 0, 0])
+    await evaluate(`document.querySelector('#settings').close()`)
+    console.log('folder import and PNG alpha ok')
+  }
+
+  // Test-only provider uses the same Start and Retake entry points as the webcam.
+  await evaluate(await fs.readFile(path.join(import.meta.dirname, 'test-fixtures/mock-camera.js'), 'utf8'))
+  await evaluate(`(async () => {
+    document.querySelector('dialog[open]')?.close(); show('attract');
+    settings = await booth.saveSettings({ ...settings, cameraId: '', noBlink: false, countdown: 0, betweenShots: 0, modePhoto: true, modeBoomerang: false, modeVideo: false, guestForm: 'off', guestRetake: true, autoPrint: false, templateId: 'builtin:classic-strip' });
+    await applySettings(); window.previousProvider = Camera.webcamProvider;
+    window.fixtureStream = await navigator.mediaDevices.getUserMedia({ video: true });
+    await Camera.webcamProvider.disconnect();
+    Camera.webcamProvider = createMockCameraProvider({ stream: fixtureStream, createCanvas: canvas });
+    Camera.webcamProvider.failShot = 2; await startCamera();
+  })()`)
+  await until(`!!stream && video.videoWidth > 0`)
+  await evaluate(`document.querySelector('#attract').click(); document.querySelector('#attract').click()`)
+  await until(`screen() === 'attract' && document.querySelector('#toast').textContent.includes('Mock capture failed')`)
+  assert.equal(await evaluate('Camera.webcamProvider.calls.length'), 2)
+  await shot('mock-error.jpg')
+  await evaluate(`Camera.webcamProvider.failShot = null; Camera.webcamProvider.calls.length = 0; document.querySelector('#attract').click(); document.querySelector('#attract').click()`)
+  await until(`screen() === 'review'`, 40000); const mockSaved = await evaluate('current.saved')
+  const mockFiles = [mockSaved.file, ...[1, 2, 3, 4].map(i => path.join(path.dirname(mockSaved.file), 'Originals', `${mockSaved.stamp}_${i}.jpg`))]
+  const hashes = await Promise.all(mockFiles.map(async f => createHash('sha256').update(await fs.readFile(f)).digest('hex')))
+  assert.equal(new Set(hashes).size, 5, 'four mock shots and composite have distinct contents')
+  const mockCalls = await evaluate('Camera.webcamProvider.calls')
+  assert.equal(mockCalls.length, 4); assert.equal(new Set(mockCalls.map(c => c.shotId)).size, 4)
+  assert.equal(new Set(mockCalls.map(c => c.sessionId)).size, 1)
+  await shot('mock-review.jpg')
+  await evaluate(`document.querySelectorAll('.thumb .pick')[0].click(); document.querySelector('#retakeBtn').click()`)
+  await until(`screen() === 'review' && Camera.webcamProvider.calls.length === 5`, 40000)
+  if (!built) {
+    await evaluate(`printCurrent = originalPrintCurrent; printCurrent()`)
+    const printed = JSON.parse(await fs.readFile(printRecord, 'utf8'))
+    assert.ok(printed[0].startsWith(outDir + path.sep) && printed[0].endsWith('_print.jpg'))
+    assert.deepEqual(printed.slice(1), [4, 6])
+    assert.ok((await fs.stat(printed[0])).size > 0)
+    console.log('print IPC contract ok (intercepted)')
+  }
+  await evaluate(`Camera.webcamProvider = previousProvider; fixtureStream.getTracks().forEach(t => t.stop())`)
+  console.log('mock failure, recovery, double start and retake ok')
 
   assert.deepEqual(consoleErrors, [], 'no uncaught page errors')
   console.log('all ok')
