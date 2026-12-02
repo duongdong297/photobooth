@@ -1,7 +1,8 @@
 // Harness-only overrides: the actual import handler still copies the selected folder.
-const { dialog, ipcMain, BrowserWindow } = require('electron')
+const { app, dialog, ipcMain, BrowserWindow } = require('electron')
 const fs = require('node:fs/promises')
 const path = require('node:path')
+app.setVersion(require('../package.json').version)
 const loadFile = BrowserWindow.prototype.loadFile
 BrowserWindow.prototype.loadFile = function (file, options) { return loadFile.call(this, path.resolve(__dirname, '..', file), options) }
 dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [process.env.BOOTH_TEST_TEMPLATE] })
