@@ -6,19 +6,21 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import assert from 'node:assert'
+import { createHash } from 'node:crypto'
 import electron from 'electron'
 
 const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'booth-e2e-'))
 const outDir = path.join(tmp, 'photos'), profile = path.join(tmp, 'profile'), shots = process.argv[2] || tmp
+const fixtureDir = path.join(tmp, 'alpha-template'), printRecord = path.join(tmp, 'print.json')
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 await fs.mkdir(shots, { recursive: true })
 
-const proc = spawn(electron, [import.meta.dirname, `--user-data-dir=${profile}`, '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--remote-debugging-port=9333'], { stdio: ['ignore', 'ignore', 'pipe'] })
+const proc = spawn(electron, [path.join(import.meta.dirname, 'test-fixtures/electron-main.js'), `--user-data-dir=${profile}`, '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--remote-debugging-port=9333'], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, BOOTH_TEST_TEMPLATE: fixtureDir, BOOTH_TEST_PRINT: printRecord } })
 let errors = '', finished = false
 proc.stderr.on('data', d => { errors += d })
-proc.on('exit', code => {
+proc.on('exit', (code, signal) => {
   if (finished) return
-  console.error(`electron exited early (code ${code})\n${errors.slice(-3000)}`)
+  console.error(`electron exited early (code ${code}, signal ${signal})\n${errors.slice(-3000)}`)
   process.exit(1)
 })
 let page
@@ -52,13 +54,25 @@ const mod = process.platform === 'darwin' ? 4 : 2 // Cmd on macOS, Ctrl elsewher
 
 try {
   await cdp('Runtime.enable')
-  await until('typeof settings === "object" && !!stream && !!template && video.videoWidth > 0')
+  try { await until('typeof settings === "object" && cameraReady && !!template && video.videoWidth > 0') }
+  catch (e) { console.error('preflight:', await evaluate(`({ url: location.href, title: document.title, errors: window.__testErrors || [], body: document.body?.textContent.slice(0, 200), ready: typeof cameraReady === 'undefined' ? null : cameraReady })`).catch(String), consoleErrors); throw e }
   await evaluate(`booth.saveSettings({ ...settings, outputDir: ${JSON.stringify(outDir)}, countdown: 1, betweenShots: 0, eventName: 'Anna & Ben', templateId: 'builtin:classic-strip' }).then(s => { settings = s; return applySettings() })`)
   await until('video.videoWidth > 0')
+  // An obsolete saved device must fall back to the default fake camera.
+  await evaluate(`settings.cameraId = 'missing-camera'; startCamera()`)
+  await until('cameraReady && video.videoWidth > 0')
+  await evaluate(`template = templates.find(t => t.id === 'builtin:single'); settings.countdown = 0; document.querySelector('#attract').click()`)
+  await until('screen() === "review"'); await evaluate('current.saved'); await evaluate('done()')
+  await evaluate(`template = templates.find(t => t.id === 'builtin:classic-strip'); settings.countdown = 1`)
+
+  await fs.rm(path.join(outDir, 'Anna & Ben'), { recursive: true, force: true })
 
   // 1. Session: files must exist while still on the review screen (saved before "Done").
   await evaluate('document.querySelector("#attract").click()')
+  await until('screen() === "capture" && document.querySelector("#count").textContent === "1"')
+  await shot('fake-webcam-countdown.jpg')
   await until('screen() === "review"')
+  await shot('fake-webcam-four-review.jpg')
   await evaluate('current.saved')
   const saved = await fs.readdir(path.join(outDir, 'Anna & Ben'))
   assert.equal(saved.length, 5, 'four shots + layout saved before Done: ' + saved)
@@ -134,6 +148,58 @@ try {
     return out.toDataURL('image/jpeg', .88)
   })()`)
   await fs.writeFile(path.join(shots, 'layouts.jpg'), Buffer.from(sheet.split(',')[1], 'base64'))
+
+  // Import a real folder through the existing IPC handler and verify transparent overlay pixels.
+  await fs.mkdir(fixtureDir)
+  const singleXml = await fs.readFile(path.join(import.meta.dirname, 'templates/single/template.xml'), 'utf8')
+  await fs.writeFile(path.join(fixtureDir, 'template.xml'), singleXml.replace('</Elements>', '<Image Name="Alpha" ImagePath="overlay.png" Left="0" Top="0" Width="1800" Height="1200" ZIndex="20" /></Elements>'))
+  const png = await evaluate(`(() => { const c = canvas(2, 1), x = c.getContext('2d'); x.fillStyle = 'rgba(255,0,0,0.5)'; x.fillRect(0, 0, 1, 1); return c.toDataURL('image/png') })()`)
+  await fs.writeFile(path.join(fixtureDir, 'overlay.png'), Buffer.from(png.split(',')[1], 'base64'))
+  await evaluate(`show('attract'); openSettings()`); await until(`document.querySelector('#settings').open`)
+  await evaluate(`document.querySelector('#import').click()`)
+  await until(`templates.some(t => t.id === 'user:alpha-template') && form.templateId.value === 'user:alpha-template'`)
+  assert.deepEqual(await fs.readFile(path.join(profile, 'templates/alpha-template/overlay.png')), await fs.readFile(path.join(fixtureDir, 'overlay.png')))
+  assert.deepEqual(await evaluate(`(() => { const img = assets['user:alpha-template']['overlay.png']; const c = canvas(2, 1), x = c.getContext('2d'); x.drawImage(img, 0, 0); return [...x.getImageData(0, 0, 2, 1).data] })()`), [255, 0, 0, 128, 0, 0, 0, 0])
+  await evaluate(`document.querySelector('#settings').close()`)
+  console.log('folder import and PNG alpha ok')
+
+  // Replace the whole provider at the same seam, using a fixture loaded only by CDP.
+  const mockSource = await fs.readFile(path.join(import.meta.dirname, 'test-fixtures/mock-camera.js'), 'utf8')
+  await evaluate(mockSource)
+  await evaluate(`booth.saveSettings({ ...settings, eventName: 'Mock session' }).then(s => { settings = s })`)
+  await evaluate(`(async () => { show('attract'); template = templates.find(t => t.id === 'builtin:classic-strip'); settings.countdown = 0; settings.betweenShots = 0;
+    window.fakeStream = await navigator.mediaDevices.getUserMedia({ video: true }); await camera.disconnect();
+    camera = createMockCameraProvider({ stream: fakeStream, createCanvas: canvas }); camera.failShot = 2; })()`)
+  await evaluate(`startCamera()`)
+  await until('cameraReady && video.videoWidth > 0')
+  await evaluate(`document.querySelector('#attract').click(); document.querySelector('#attract').click()`)
+  await until(`screen() === 'attract' && document.querySelector('#toast').textContent.includes('Mock capture failed')`)
+  assert.equal(await evaluate('camera.calls.length'), 2)
+  await shot('mock-capture-error.jpg')
+  await evaluate(`camera.failShot = null; camera.calls.length = 0; document.querySelector('#attract').click(); document.querySelector('#attract').click()`)
+  await until(`screen() === 'review'`); await evaluate('current.saved')
+  const calls = await evaluate('camera.calls')
+  assert.equal(calls.length, 4); assert.equal(new Set(calls.map(c => c.shotId)).size, 4); assert.equal(new Set(calls.map(c => c.sessionId)).size, 1)
+  const mockFiles = await fs.readdir(path.join(outDir, 'Mock session'))
+  assert.equal(mockFiles.length, 5, 'mock session saves four shots and one composite')
+  assert.equal(new Set(mockFiles).size, 5)
+  const hashes = await Promise.all(mockFiles.map(async file => createHash('sha256').update(await fs.readFile(path.join(outDir, 'Mock session', file))).digest('hex')))
+  assert.equal(new Set(hashes).size, 5, 'mock photos and composite have distinct contents')
+  // Intercept print IPC in the test main process: no OS print call is made.
+  await evaluate(`document.querySelector('#print').click()`)
+  await until(`document.querySelector('#print').disabled`)
+  let printed
+  for (let n = 0; n < 100 && !printed; n++) { printed = await fs.readFile(printRecord, 'utf8').then(JSON.parse).catch(() => null); if (!printed) await sleep(100) }
+  assert.ok(printed, 'print IPC was invoked')
+  assert.ok(printed[0].startsWith(path.join(outDir, 'Mock session') + path.sep) && printed[0].endsWith('_print.jpg'))
+  assert.deepEqual(printed.slice(1), [4, 6])
+  assert.ok((await fs.stat(printed[0])).size > 0)
+  console.log('print IPC contract ok (intercepted)')
+  await shot('mock-recovery-review.jpg')
+  await evaluate(`document.querySelector('#retake').click()`)
+  await until(`screen() === 'review'`); await evaluate('current.saved')
+  assert.equal(await evaluate('camera.calls.length'), 8)
+  console.log('mock error, recovery, double start and retake ok')
 
   assert.deepEqual(consoleErrors, [], 'no uncaught page errors')
   console.log('all ok')

@@ -1,4 +1,4 @@
-/* global booth, Layout */
+/* global booth, Layout, createWebcamProvider */
 const $ = s => document.querySelector(s)
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 const FILTERS = {
@@ -10,7 +10,7 @@ const FILTERS = {
   fade: ['Faded', 'contrast(.85) brightness(1.1) saturate(.7)'],
 }
 const video = $('#video'), form = $('#settingsForm')
-let settings, templates = [], template, assets = {}, stream, current, reviewTimer
+let settings, templates = [], template, assets = {}, current, reviewTimer, cameraReady = false
 
 const show = screen => { document.body.dataset.screen = screen }
 const screen = () => document.body.dataset.screen
@@ -25,16 +25,24 @@ function toast(msg) {
   toast.timer = setTimeout(() => t.classList.remove('on'), 4000)
 }
 
+let camera = createWebcamProvider({ mediaDevices: navigator.mediaDevices, video, createCanvas: canvas, isMirrored: () => settings.mirror })
+let cameraGeneration = 0
 async function startCamera() {
-  stream?.getTracks().forEach(t => t.stop())
-  const size = { width: { ideal: 3840 }, height: { ideal: 2160 } }
-  stream = await navigator.mediaDevices.getUserMedia({ video: { ...size, deviceId: settings.cameraId ? { exact: settings.cameraId } : undefined } })
-    .catch(() => navigator.mediaDevices.getUserMedia({ video: size }))
-    .catch(() => null)
-  video.srcObject = stream
+  const generation = ++cameraGeneration
+  cameraReady = false
+  video.srcObject = null
   video.classList.toggle('mirror', settings.mirror)
-  if (!stream) toast('No camera found. Hold the top-right corner to open settings.')
+  try {
+    await camera.connect(settings.cameraId)
+    const live = await camera.startLiveView()
+    if (generation !== cameraGeneration) return
+    video.srcObject = live.stream
+    cameraReady = true
+  } catch (e) {
+    if (generation === cameraGeneration && e.code !== 'CANCELLED') toast('No camera found. Hold the top-right corner to open settings.')
+  }
 }
+addEventListener('beforeunload', () => { cameraGeneration++; camera.disconnect() })
 
 // Parses every template and preloads their images into assets[templateId][src].
 async function loadTemplates() {
@@ -55,13 +63,6 @@ async function applySettings() {
   $('#startText').textContent = settings.startText
   await loadTemplates()
   await startCamera()
-}
-
-function grab() {
-  const c = canvas(video.videoWidth, video.videoHeight), ctx = c.getContext('2d')
-  if (settings.mirror) ctx.setTransform(-1, 0, 0, 1, c.width, 0)
-  ctx.drawImage(video, 0, 0)
-  return c
 }
 
 // Colorful numbered stand-ins for photos, used by layout previews and the editor.
@@ -157,17 +158,18 @@ async function saveSession({ shots, sheet }) {
 
 async function startSession() {
   if (screen() !== 'attract') return
-  if (!stream || !template) return toast(!stream ? 'No camera found.' : 'No layout available.')
+  if (!cameraReady || !template) return toast(!cameraReady ? 'No camera found.' : 'No layout available.')
   if (!video.videoWidth) return toast('Camera is starting, try again in a moment.')
   clearTimeout(reviewTimer)
   show('capture')
   try {
-    const shots = []
+    const shots = [], sessionId = crypto.randomUUID()
     for (let i = 1; i <= template.shots; i++) {
       $('#status').textContent = template.shots > 1 ? `Photo ${i} of ${template.shots}` : ''
       for (let n = settings.countdown; n > 0; n--) { $('#count').textContent = n; await sleep(1000) }
       $('#count').textContent = ''
-      shots.push(grab())
+      const result = await camera.captureStill({ sessionId, shotId: `${sessionId}-${i}` })
+      shots.push(result.image)
       $('#flash').classList.remove('on'); void $('#flash').offsetWidth; $('#flash').classList.add('on')
       if (i < template.shots) await sleep(settings.betweenShots * 1000)
     }
@@ -224,8 +226,8 @@ function requestSettings() {
 }
 
 async function openSettings() {
-  const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput')
-  fill(form.cameraId, [['', 'Default camera'], ...cams.map((d, i) => [d.deviceId, d.label || `Camera ${i + 1}`])])
+  const cams = await camera.listDevices()
+  fill(form.cameraId, [['', 'Default camera'], ...cams.map((d, i) => [d.id, d.label || `Camera ${i + 1}`])])
   fillTemplates()
   fill(form.filter, Object.entries(FILTERS).map(([k, [label]]) => [k, label]))
   fill(form.printer, [['', 'Ask each time (print dialog)'], ...(await booth.listPrinters()).map(p => [p.name, p.displayName || p.name])])

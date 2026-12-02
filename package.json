@@ -23,6 +23,7 @@
       "preload.js",
       "index.html",
       "app.js",
+      "camera.js",
       "editor.js",
       "layout.js",
       "templates/**"

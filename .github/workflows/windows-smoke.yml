@@ -1,0 +1,33 @@
+name: Windows packaged smoke
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: New-Item -ItemType Directory -Force artifacts/windows-smoke
+      - run: npm ci
+      - run: npm test
+      - name: Build Windows x64 unpacked app
+        shell: pwsh
+        run: |
+          npx electron-builder --win --x64 --dir --publish never 2>&1 | Tee-Object -FilePath artifacts/windows-smoke/build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run packaged Electron smoke
+        run: node scripts/windows-smoke.mjs 'dist/win-unpacked/Open Photo Booth.exe' artifacts/windows-smoke
+      - name: Upload smoke logs and screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64-smoke
+          path: artifacts/windows-smoke/
+          if-no-files-found: warn
