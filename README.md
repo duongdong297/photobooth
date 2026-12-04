@@ -17,6 +17,8 @@
 
 ---
 
+**Windows x64 thử nghiệm:** [Hướng dẫn cài đặt và kết nối digiCamControl (tiếng Việt)](windows/README.md)
+
 ## Contents
 
 - [Why Open Photo Booth?](#why-open-photo-booth)
