@@ -26,6 +26,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run packaged Electron smoke
         run: node scripts/windows-smoke.mjs 'dist/win-unpacked/Open Photo Booth.exe' artifacts/windows-smoke
+      - name: Build Windows x64 installer
+        shell: pwsh
+        run: |
+          npx electron-builder --win nsis --x64 --prepackaged dist/win-unpacked --publish never 2>&1 | Tee-Object -FilePath artifacts/windows-smoke/installer.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installers = @(Get-ChildItem dist -Filter 'Open-Photo-Booth-*-win-x64.exe' -File)
+          if ($installers.Count -ne 1) { throw "Expected one x64 installer, found $($installers.Count)" }
+          Get-FileHash -Algorithm SHA256 $installers[0].FullName | Format-List | Out-File artifacts/windows-smoke/installer-sha256.txt
+      - name: Upload Windows x64 installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64-installer
+          path: dist/Open-Photo-Booth-*-win-x64.exe
+          if-no-files-found: error
       - name: Upload smoke logs and screenshots
         if: always()
         uses: actions/upload-artifact@v7
