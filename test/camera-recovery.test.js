@@ -47,6 +47,7 @@ module.exports = async function testRecovery() {
     await assert.rejects(corruptCopy.stage(source, output), /does not match/)
     assert.deepEqual(await fs.readFile(source), image, 'mismatched copy preserves the helper file')
     const syncFailure = createCameraRecovery(state, { ...fs, open: async (file, flags) => {
+      if (String(file).endsWith('.part')) assert.equal(flags, 'r+', 'recovery copy must be writable for fsync on Windows')
       const handle = await fs.open(file, flags)
       return String(file).endsWith('.part') ? { sync: async () => { throw Object.assign(new Error('sync failed'), { code: 'EIO' }) }, close: () => handle.close() } : handle
     } })

@@ -57,7 +57,7 @@ function createCameraRecovery(root, io = fs) {
     const id = randomUUID(), dir = await folder(outputDir), partial = path.join(dir, `${id}.part`), target = path.join(dir, `${id}.jpg`)
     // The helper's persistent copy remains if copying or syncing the chosen destination fails.
     await io.copyFile(source, partial, constants.COPYFILE_EXCL)
-    const file = await io.open(partial, 'r')
+    const file = await io.open(partial, 'r+')
     try { await file.sync() } finally { await file.close() }
     const [original, copied] = await Promise.all([expectedBytes ? Promise.resolve(expectedBytes) : io.readFile(source), io.readFile(partial)])
     if (!original.equals(copied)) throw new Error('Recovery copy does not match the helper JPEG')
