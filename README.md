@@ -216,7 +216,7 @@ Good to know:
 - If the camera is unplugged or its battery dies mid-event, the booth carries on with a webcam and switches back when the camera returns.
 - Live view pauses after 10 idle minutes on the start screen to keep the camera cool, and resumes at the next touch.
 - This is new. The camera code is written against Sony's and Nikon's SDKs and checked with a simulated camera, but has had little time on real bodies, and the Windows side is untested. Please [report](https://github.com/robert-schmidt/open-photo-booth/issues) what works and what doesn't, with your camera model.
-- The **macOS downloads** control cameras. The **Windows download doesn't yet** (its camera code hasn't been built on Windows): there, every camera works in webcam mode.
+- The **macOS downloads** control cameras. The regular Windows download supports webcam mode; a separate [Windows x64 test pre-release and guide](windows/README.md) adds an experimental digiCamControl connection. Canon and digiCamControl hardware on Windows have not yet been validated.
 - Sony and Nikon Z control needs a build that includes the makers' SDKs. They can't be kept in this repository, so a build from source has none unless you add them (see [Development](#development)). libgphoto2 is open source: `npm run build:gphoto` adds it to any build on macOS. Without either, every camera still works in webcam mode.
 
 **2. Webcam mode.** Open Photo Booth also uses your operating system's camera system, so anything that shows up as a camera works:
