@@ -53,7 +53,7 @@ function createCameraRecovery(root, io = fs) {
     if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Invalid recovery directory')
     return target
   }
-  async function stage(source, outputDir, expectedBytes) {
+  async function stage(source, outputDir, expectedBytes, keepSource = false) {
     const id = randomUUID(), dir = await folder(outputDir), partial = path.join(dir, `${id}.part`), target = path.join(dir, `${id}.jpg`)
     // The helper's persistent copy remains if copying or syncing the chosen destination fails.
     await io.copyFile(source, partial, constants.COPYFILE_EXCL)
@@ -62,7 +62,7 @@ function createCameraRecovery(root, io = fs) {
     const [original, copied] = await Promise.all([expectedBytes ? Promise.resolve(expectedBytes) : io.readFile(source), io.readFile(partial)])
     if (!original.equals(copied)) throw new Error('Recovery copy does not match the helper JPEG')
     await io.rename(partial, target)
-    await io.unlink(source).catch(() => {})
+    if (!keepSource) await io.unlink(source).catch(() => {})
     return id
   }
   async function resolved() { await io.unlink(marker) }

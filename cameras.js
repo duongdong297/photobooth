@@ -11,6 +11,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { randomUUID } = require('node:crypto')
 const { createCameraRecovery } = require('./camera-recovery')
+const DigiCamControl = require('./digicamcontrol')
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 const EXE = process.platform === 'win32' ? 'camera-helper.exe' : 'camera-helper'
@@ -107,6 +108,7 @@ async function lost() {
   await recovery.begin().catch(() => {})
   if (want !== w) return
   w.state('lost')
+  if (w.digi) { await w.digi.close().catch(() => {}); return }
   while (want === w) {
     await sleep(2000)
     if (want !== w) return
@@ -126,11 +128,9 @@ async function lost() {
 }
 
 async function list() {
-  try {
-    return (await call('list', '', LOOK)).cameras.map(c => ({ id: `tether:${c.id}`, name: c.name }))
-  } catch {
-    return [] // no helper on this platform
-  }
+  const devices = await call('list', '', LOOK).then(r => r.cameras.map(c => ({ id: `tether:${c.id}`, name: c.name }))).catch(() => [])
+  if (process.platform === 'win32' && await DigiCamControl.available()) devices.push({ id: 'tether:digicamcontrol', name: 'digiCamControl service' })
+  return devices
 }
 
 // Starts live view. frame(jpeg) gets each frame; state(s) hears 'lost' when the camera goes away and 'ready' when it's back.
@@ -138,20 +138,31 @@ async function open(id, frame, state) {
   await close()
   if (!id.startsWith('tether:')) throw new Error('camera not found')
   const epoch = generation
-  if (!(await recovery.claim()) || await recovery.hasUncertain()) uncertain = true
+  const claimed = await recovery.claim()
+  if (!claimed || await recovery.hasUncertain()) uncertain = true
   if (epoch !== generation) throw new Error('Camera connection was canceled')
-  try { await call('open', id.slice(7)) } catch (e) { throw new Error(`Camera open failed: ${e.message}`) }
-  if (epoch !== generation) throw new Error('Camera connection was canceled')
-  try { await call('live', '1') } catch (e) { throw new Error(`Enable live view failed: ${e.message}`) }
-  if (epoch !== generation) throw new Error('Camera connection was canceled')
-  want = { id, frame, state, ready: true }
+  let digi
+  if (id === 'tether:digicamcontrol' && process.platform === 'win32') {
+    digi = DigiCamControl.createDigiCamControl(frame, lost)
+    try { await digi.live(true) } catch (e) {
+      await digi.close().catch(() => {})
+      if (claimed && !uncertain && epoch === generation && !(await recovery.hasUncertain())) await recovery.clearSession().catch(() => { uncertain = true })
+      throw new Error(`Enable digiCamControl live view failed: ${e.message}`)
+    }
+  } else {
+    try { await call('open', id.slice(7)) } catch (e) { throw new Error(`Camera open failed: ${e.message}`) }
+    if (epoch !== generation) throw new Error('Camera connection was canceled')
+    try { await call('live', '1') } catch (e) { throw new Error(`Enable live view failed: ${e.message}`) }
+  }
+  if (epoch !== generation) { if (digi) await digi.close().catch(() => {}); throw new Error('Camera connection was canceled') }
+  want = { id, frame, state, ready: true, digi }
 }
 
 async function close() {
   if (closing) return closing
   generation++
   if (!want) return
-  want = null
+  const owner = want; want = null
   challenge = null
   if (taking) {
     uncertain = true
@@ -161,7 +172,7 @@ async function close() {
   }
   closing = (async () => {
     try {
-      await call('close')
+      if (owner.digi) await owner.digi.close(); else await call('close')
       if (!uncertain) await recovery.clearSession()
     } catch { uncertain = true }
   })()
@@ -180,15 +191,16 @@ async function shoot(outputDir) {
     await recovery.begin() // survives a crash after the shutter is sent
     if (owner !== want || !owner.ready || epoch !== generation) throw new Error('Camera disconnected before shutter')
     if (canonTest) { await call('live', '0'); paused = true }
-    const { file, proc } = await call('shoot', '', owner.id === 'tether:gphoto:Canon EOS 5D Mark III' ? 60000 : TIMEOUT)
-    if (owner !== want || !owner.ready || epoch !== generation || helper !== proc) throw new Error('Stale camera reply after disconnect')
-    if (typeof file !== 'string' || path.dirname(path.resolve(file)) !== path.resolve(proc.workDir)) throw new Error('Invalid camera transfer path')
+    const result = owner.digi ? await owner.digi.capture(recoveryRoot) : await call('shoot', '', owner.id === 'tether:gphoto:Canon EOS 5D Mark III' ? 60000 : TIMEOUT)
+    const { file, proc } = result, workDir = owner.digi ? result.workDir : proc.workDir
+    if (owner !== want || !owner.ready || epoch !== generation || (!owner.digi && helper !== proc)) throw new Error('Stale camera reply after disconnect')
+    if (typeof file !== 'string' || path.dirname(path.resolve(file)) !== path.resolve(workDir)) throw new Error('Invalid camera transfer path')
     const stat = await fs.lstat(file)
     if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Invalid camera transfer file')
     const jpeg = await fs.readFile(file)
     if (jpeg.length < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8 || jpeg.at(-2) !== 0xff || jpeg.at(-1) !== 0xd9) throw new Error('Incomplete camera JPEG transfer')
-    const recoveryId = await recovery.stage(file, outputDir, jpeg)
-    if (owner !== want || !owner.ready || epoch !== generation || helper !== proc) throw new Error('Camera disconnected during transfer')
+    const recoveryId = await recovery.stage(file, outputDir, jpeg, !!owner.digi)
+    if (owner !== want || !owner.ready || epoch !== generation || (!owner.digi && helper !== proc)) throw new Error('Camera disconnected during transfer')
     await recovery.resolved()
     return { jpeg, recoveryId }
   } catch (error) {
@@ -207,6 +219,7 @@ async function shoot(outputDir) {
     throw Object.assign(new Error(`Camera capture failed or timed out; the shutter outcome may be unknown. Reconcile the camera before trying again. ${error.message}`), { code: 'CAPTURE_UNCERTAIN' })
   } finally {
     if (paused && owner === want && owner.ready && epoch === generation && helper) await call('live', '1').catch(() => {})
+    if (owner.digi && owner !== want) await owner.digi.close().catch(() => {})
     taking = false
   }
 }
@@ -230,16 +243,17 @@ async function reconcile() {
 const recoveryDirectory = () => recoveryRoot
 
 const ready = () => { if (!want?.ready) throw new Error('camera not connected') }
-async function focus() { ready(); await call('focus') }
-async function live(on) { ready(); await call('live', on ? '1' : '0') }
+async function focus() { ready(); if (!want.digi) await call('focus') }
+async function live(on) { ready(); if (want.digi) await want.digi.live(on); else await call('live', on ? '1' : '0') }
 // The open camera's name and battery ("AC", "80%" or "").
-async function status() { ready(); const { name, battery } = await call('status'); return { name, battery } }
+async function status() { ready(); if (want.digi) return { name: 'digiCamControl service', battery: '' }; const { name, battery } = await call('status'); return { name, battery } }
 
 // The open camera's own settings (Prop in camera-helper/helper.h) and its flash: "ready", "charging", "none" or "".
-async function props() { ready(); const { props, flash } = await call('props'); return { props, flash } }
+async function props() { ready(); if (want.digi) return { props: [], flash: '' }; const { props, flash } = await call('props'); return { props, flash } }
 // Changes one to the index-th value the camera offers. Checked here: the command goes to the helper as a line of text.
 async function set(key, index) {
   ready()
+  if (want.digi) throw new Error('Use digiCamControl to change camera settings')
   if (!/^\w+$/.test(key) || !Number.isInteger(index) || index < 0) throw new Error('not a camera setting')
   await call('set', `${key} ${index}`)
 }
