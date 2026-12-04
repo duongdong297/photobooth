@@ -235,6 +235,8 @@ try {
   assert.ok(await moving(), 'frames again after a touch')
   const recoveryBeforeSession = new Set(await fs.readdir(recoveryDir))
   const shotCountBefore = await evaluate(`booth.camera.sim('stats').then(s => s.triggers)` )
+  await evaluate(`window.previewCount = 0; new MutationObserver(() => { if (!document.querySelector('#shotPreview').hidden) window.previewCount++ }).observe(document.querySelector('#shotPreview'), { attributes: true, attributeFilter: ['hidden'] })`)
+  await evaluate(`window.countdownCount = 0; new MutationObserver(() => { if (document.querySelector('#count').textContent === '1') window.countdownCount++ }).observe(document.querySelector('#count'), { childList: true })`)
   await evaluate('document.querySelector("#attract").click()')
   await until(`screen() === 'capture' && document.body.classList.contains('framed')`)
   const slotShape = `(e => e.w / e.h)(template.elements.find(e => e.type === 'Photo'))`, shown = `(r => r.width / r.height)(video.getBoundingClientRect())`
@@ -242,7 +244,12 @@ try {
   await until(`parseFloat(video.style.objectPosition.split(' ')[1]) < 30`, 5000) // the face is near the top of this photo
   await sleep(500) // eased into place
   await shot('capture-framed.jpg')
+  await until(`!document.querySelector('#shotPreview').hidden`)
+  assert.ok(await evaluate(`document.querySelector('#shotPreview').width > 0`), 'captured image is displayed')
+  await shot('camera-instant-preview.jpg')
   await until('screen() === "review"', 30000)
+  assert.equal(await evaluate('window.previewCount'), 4, 'each captured photo has an instant preview')
+  assert.equal(await evaluate('window.countdownCount'), 4, 'each captured photo has a countdown')
   assert.ok(await evaluate(`!document.body.classList.contains('framed')`), 'the full preview is back after the countdown')
   const tethered = await evaluate('current.saved.then(r => r.stamp)')
   assert.equal(await evaluate(`booth.camera.sim('stats').then(s => s.triggers)`) - shotCountBefore, 4, 'four helper shots for four session slots')
@@ -261,6 +268,20 @@ try {
   await shot('camera-four-review.jpg')
   console.log('simulated controlled camera: four triggers and byte-for-byte originals ok')
   await evaluate('Review.finish()')
+  await until(`screen() === 'attract'`)
+  await evaluate('document.querySelector("#attract").click()')
+  await until(`screen() === 'review'`, 30000)
+  const secondStamp = await evaluate('current.saved.then(r => r.stamp)')
+  assert.notEqual(secondStamp, tethered, 'consecutive sessions have distinct output names')
+  assert.equal(await evaluate(`booth.camera.sim('stats').then(s => s.triggers)`) - shotCountBefore, 8, 'two sessions trigger exactly eight times')
+  assert.equal(await evaluate('window.previewCount'), 8, 'both sessions show each captured photo')
+  assert.equal(await evaluate('window.countdownCount'), 8, 'both sessions count down for every photo')
+  const secondFiles = (await fs.readdir(path.join(outDir, 'Anna & Ben'), { recursive: true })).filter(f => path.basename(f).startsWith(secondStamp) && f.endsWith('.jpg'))
+  assert.equal(secondFiles.length, 5, 'second session has four originals and a composite')
+  await shot('camera-second-session.jpg')
+  await evaluate('Review.finish()')
+  await until(`screen() === 'attract'`)
+  console.log('two consecutive controlled sessions: eight triggers and ten files ok')
   // A later shot fails: the first original must already be durable, with no preview substituted.
   const originalsDir = path.join(outDir, 'Anna & Ben', 'Originals')
   const beforeFailure = new Set(await fs.readdir(originalsDir))
@@ -397,7 +418,7 @@ try {
   await evaluate(`(p => { p.value = ${JSON.stringify(first)}; p.dispatchEvent(new Event('change')) })(document.querySelector('#eventId'))`)
   await until(`settings.eventId === ${JSON.stringify(first)} && document.querySelector('#eventId').value === ${JSON.stringify(first)} && form.eventName.value !== 'Gala'`) // the settings refilled
   assert.equal(await evaluate('form.eventName.value + "|" + form.countdown.value'), 'Anna & Ben|1')
-  assert.equal(await evaluate('document.querySelector("#eventStats").textContent'), '2 sessions · 0 prints') // the first session and the successful controlled-camera session
+  assert.equal(await evaluate('document.querySelector("#eventStats").textContent'), '3 sessions · 0 prints') // one webcam and two controlled-camera sessions
   await evaluate('document.querySelector("#settings").close()')
   await evaluate(`booth.removeEvent(${JSON.stringify(gala)})`)
   assert.deepEqual((await evaluate('booth.listEvents()')).events.map(e => e.eventName), ['Anna & Ben'])

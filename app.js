@@ -256,7 +256,12 @@ async function startSession() {
       const shot = await shoot({ sessionId, shotId: `${sessionId}-${i}` })
       await save(shot, `${stamp}_${i}.jpg`)
       shots.push(shot)
-      if (i < template.shots) await sleep(settings.betweenShots * 1000)
+      const preview = $('#shotPreview')
+      preview.width = shot.width; preview.height = shot.height
+      preview.getContext('2d').drawImage(shot, 0, 0)
+      preview.hidden = false
+      await sleep(Math.max(1000, settings.betweenShots * 1000))
+      preview.hidden = true
     }
     current = { shots, stamp }
     await Review.open() // sets current.sheet with the event's default look, so the first save already has it
@@ -266,6 +271,7 @@ async function startSession() {
     show('attract')
     toast(`Something went wrong: ${e.message}`)
   } finally {
+    $('#shotPreview').hidden = true
     frame(false)
   }
 }

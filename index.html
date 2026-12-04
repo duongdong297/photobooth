@@ -51,6 +51,7 @@
   @keyframes pulse { 50% { transform: scale(1.06); } }
 
   #capture { place-items: center; }
+  #shotPreview { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
   #status { position: absolute; top: 4vh; width: 100%; text-align: center; font-size: 2.2rem; text-shadow: 0 2px 10px #000; }
   #count { font-size: 40vh; font-weight: 800; text-shadow: 0 0 60px rgba(0,0,0,.6); }
   /* During a photo countdown, the preview is just the shape of the layout's photo (see frame() in app.js). */
@@ -260,7 +261,7 @@
   <section id="attract" class="screen">
     <div><h1 id="eventTitle"></h1><span id="startText" class="cta">Touch to start</span><div id="modes" class="modes" hidden></div><div id="characters" class="characters" hidden></div></div>
   </section>
-  <section id="capture" class="screen"><div id="status"></div><div id="count"></div><button id="stopRec" class="stop-rec" data-tr hidden>■ Stop</button></section>
+  <section id="capture" class="screen"><canvas id="shotPreview" hidden></canvas><div id="status"></div><div id="count"></div><button id="stopRec" class="stop-rec" data-tr hidden>■ Stop</button></section>
   <section id="review" class="screen">
     <canvas id="result" aria-label="Your photos" data-tr-label></canvas>
     <div id="aiBusy" role="status" hidden><p id="aiBusyText"></p><div class="ai-bar"><i></i></div><button id="aiSkip" data-tr>Skip</button></div>
@@ -437,7 +438,7 @@
         <label for="chromaTolerance">Green screen tolerance</label><input id="chromaTolerance" name="chromaTolerance" type="range" min="1" max="100">
         <label for="noBlink">Pick the frame without blinks</label><input id="noBlink" name="noBlink" type="checkbox">
         <label for="countdown">Countdown (s)</label><input id="countdown" name="countdown" type="number" min="0" max="10">
-        <label for="betweenShots">Pause between photos (s)</label><input id="betweenShots" name="betweenShots" type="number" min="0" max="10">
+        <label for="betweenShots">Photo preview / pause (s)</label><input id="betweenShots" name="betweenShots" type="number" min="0" max="10">
         <label for="reviewSeconds">Finish after no touch for (s)</label><input id="reviewSeconds" name="reviewSeconds" type="number" min="3" max="300">
         <label for="outputDir">Save photos to</label>
         <div class="row"><input id="outputDir" name="outputDir" readonly><button type="button" id="choose">Choose…</button></div>
