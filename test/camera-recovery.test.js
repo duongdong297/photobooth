@@ -63,13 +63,19 @@ module.exports = async function testRecovery() {
     } })
     await assert.rejects(archiveFailure.archiveUncertain('tether:sim'), e => e.code === 'EIO')
     assert.deepEqual(await fs.readFile(path.join(state, 'UNCERTAIN')), markerBefore, 'failed archive leaves original marker locked')
-    await recovery.archiveUncertain('tether:sim')
-    assert.equal(await recovery.hasUncertain(), false)
-    const archives = await fs.readdir(path.join(state, 'archive'))
-    assert.ok(archives.length >= 1)
-    for (const archive of archives) {
-      assert.deepEqual(await fs.readFile(path.join(state, 'archive', archive, 'UNCERTAIN')), markerBefore)
-      assert.equal(JSON.parse(await fs.readFile(path.join(state, 'archive', archive, 'operator.json'), 'utf8')).previousCameraIdentity, 'unknown')
+    if (process.platform === 'win32') {
+      await assert.rejects(recovery.archiveUncertain('tether:sim'), e => e.code === 'EPERM')
+      assert.deepEqual(await fs.readFile(path.join(state, 'UNCERTAIN')), markerBefore, 'Windows directory fsync failure keeps capture locked')
+      console.log('Windows recovery remains locked when directory fsync is unavailable')
+    } else {
+      await recovery.archiveUncertain('tether:sim')
+      assert.equal(await recovery.hasUncertain(), false)
+      const archives = await fs.readdir(path.join(state, 'archive'))
+      assert.ok(archives.length >= 1)
+      for (const archive of archives) {
+        assert.deepEqual(await fs.readFile(path.join(state, 'archive', archive, 'UNCERTAIN')), markerBefore)
+        assert.equal(JSON.parse(await fs.readFile(path.join(state, 'archive', archive, 'operator.json'), 'utf8')).previousCameraIdentity, 'unknown')
+      }
     }
     assert.ok(await fs.stat(path.join(state, 'SESSION')), 'session remains locked across an interrupted recovery')
     console.log('camera recovery ok')
