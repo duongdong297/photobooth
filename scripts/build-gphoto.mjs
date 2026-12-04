@@ -41,6 +41,35 @@ for (const [url, sha256] of Object.entries(sources)) {
   run('tar', ['-xf', file, '-C', src])
 }
 
+// Preserve the origin of specific harmless raw PTP property events flattened into UNKNOWN text.
+const ptpFile = path.join(src, 'libgphoto2-2.5.34', 'camlibs', 'ptp2', 'library.c')
+let ptp = fs.readFileSync(ptpFile, 'utf8')
+const replaceOnce = (before, after) => {
+  if (ptp.split(before).length !== 2) throw new Error('Pinned PTP2 source does not match the event patch')
+  ptp = ptp.replace(before, after)
+}
+replaceOnce('int\ncamera_abilities (CameraAbilitiesList *list)\n{', '#include "booth-ptp-events.h"\n\nint\ncamera_abilities (CameraAbilitiesList *list)\n{')
+replaceOnce('\t\ta.device_type\t\t= GP_DEVICE_STILL_CAMERA;\n\t\ta.operations\t\t= GP_OPERATION_NONE;', '\t\ta.device_type\t\t= GP_DEVICE_STILL_CAMERA;\n\t\ta.reserved8 = BOOTH_PTP_EVENT_VERSION;\n\t\ta.operations\t\t= GP_OPERATION_NONE;')
+const propStart = ptp.indexOf('\tcase PTP_EC_DevicePropChanged: {\n')
+const propEnd = ptp.indexOf('\n\tcase PTP_EC_ObjectInfoChanged:', propStart)
+if (propStart < 0 || propEnd < 0) throw new Error('Pinned PTP2 property handler not found')
+const property = ptp.slice(propStart, propEnd)
+const propertyEnd = '\t\tptp_free_devicepropdesc (&dpd);\n\t\tbreak;'
+if (property.split(propertyEnd).length !== 2) throw new Error('Pinned PTP2 property handler changed')
+ptp = ptp.slice(0, propStart) + property.replace(propertyEnd, '\t\tptp_free_devicepropdesc (&dpd);\n\t\tif (event.Param1 == PTP_DPC_BatteryLevel || event.Param1 == PTP_DPC_FNumber ||\n\t\t    event.Param1 == PTP_DPC_ExposureTime || event.Param1 == PTP_DPC_ExposureBiasCompensation) {\n\t\t\tfree (*eventdata); *eventdata = NULL;\n\t\t\t*eventtype = (CameraEventType)BOOTH_PTP_SAFE_PROPERTY_EVENT;\n\t\t}\n\t\tbreak;') + ptp.slice(propEnd)
+fs.copyFileSync(path.join(import.meta.dirname, '..', 'camera-helper', 'ptp-events.h'), path.join(path.dirname(ptpFile), 'booth-ptp-events.h'))
+fs.writeFileSync(ptpFile, ptp)
+const packFile = path.join(path.dirname(ptpFile), 'ptp-pack.c'), pack = fs.readFileSync(packFile, 'utf8')
+const packStart = 'static inline int\nptp_unpack_EOS_events ('
+const packLog = '\t\tsnprintf(prefix, sizeof(prefix), "event %3d:%04x:", i, ec);'
+if (pack.split(packStart).length !== 2 || pack.split(packLog).length !== 2) throw new Error('Pinned EOS decoder changed')
+fs.writeFileSync(packFile, pack.replace(packStart, '#include "booth-ptp-events.h"\n\n' + packStart).replace(packLog,
+  '\t\tif ((ec == PTP_EC_CANON_EOS_PropValueChanged || ec == PTP_EC_CANON_EOS_AvailListChanged) && size >= PTP_cee_Prop_Val_Data)\n\t\t\tbooth_trace_eos(ec, 1, dtoh32a(curdata + PTP_cee_DPC));\n\t\telse booth_trace_eos(ec, 0, 0);\n' + packLog))
+const eventHeader = path.join(src, 'libgphoto2-2.5.34', 'gphoto2', 'gphoto2-camera.h')
+const header = fs.readFileSync(eventHeader, 'utf8'), lastEvent = '\tGP_EVENT_FILE_CHANGED\t/**< CameraFilePath* = file path on camfs */'
+if (header.split(lastEvent).length !== 2) throw new Error('Pinned gphoto event enum changed')
+fs.writeFileSync(eventHeader, header.replace(lastEvent, lastEvent + ',\n\tGP_EVENT_BOOTH_PROPERTY = 0x4250 /**< private PTP2 property provenance */'))
+
 // libgphoto2's configure stops if there is no pkg-config. This stand-in passes its version check and knows of no package,
 // so the only libraries found are the ones named to configure below.
 const pkgConfig = path.join(src, 'pkg-config')

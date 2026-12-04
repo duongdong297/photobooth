@@ -21,6 +21,9 @@ struct Error : std::runtime_error {
 // One kind of camera: a maker's SDK, or the simulated camera. Camera ids start with the backend's name. Every method
 // runs on the main thread; SDK callbacks on other threads leave what they bring for tick() to pick up.
 struct Camera { std::string id, name; };
+inline void rejectStaleFile(bool stale) {
+  if (stale) throw Error("pre_shutter_unresolved", "an earlier camera file event needs reconciliation");
+}
 // One setting of the camera that the app shows: "mode" (exposure mode), "iso", "isoAuto", "shutter", "aperture", "ev"
 // (exposure compensation), "wb", "flash", "flashEv" or "preview". options are the values the camera offers right now, as
 // text; value is the one that's set (an index into them); writable is false when the camera's dial or mode decides it.
@@ -36,6 +39,7 @@ struct Backend {
   virtual std::vector<Prop> props() { return {}; } // the settings this camera has, in the order to show them
   virtual void setProp(const std::string&, int) { throw Error("unsupported", "this camera's settings can't be changed from the booth"); }
   virtual std::string flashUnit() { return ""; } // "ready", "charging", "none", or "" when the camera doesn't say
+  virtual void inspectEvents(const fs::path&) { throw Error("unsupported", "event diagnostic is unavailable"); }
   virtual std::string shoot(const fs::path& dir) = 0; // the camera's JPEG, saved in dir (its path in UTF-8)
   virtual void tick() {} // on every turn of the main loop (at least every 15 ms): send live view frames, notice a lost camera
   virtual void sim(const std::string&) { throw Error("bad_op", "not a simulated camera"); }

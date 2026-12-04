@@ -237,3 +237,18 @@ async function mockCameraTests() {
   console.log('mock camera ok')
 }
 mockCameraTests().catch(e => { console.error(e); process.exitCode = 1 })
+
+require('./test/camera-recovery.test.js')().catch(e => { console.error(e); process.exitCode = 1 })
+
+{
+  const { spawnSync } = require('node:child_process')
+  const result = spawnSync(process.execPath, [path.join(__dirname, 'test/camera-late.test.js')], { encoding: 'utf8', timeout: 15000 })
+  assert.equal(result.status, 0, result.stderr || result.stdout || String(result.error))
+  console.log(result.stdout.trim())
+}
+{
+  const { spawnSync } = require('node:child_process')
+  const result = spawnSync(process.execPath, [path.join(__dirname, 'test/camera-close.test.js')], { encoding: 'utf8', timeout: 15000 })
+  assert.equal(result.status, 0, result.stderr || result.stdout || String(result.error))
+  console.log(result.stdout.trim())
+}

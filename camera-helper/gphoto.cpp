@@ -13,9 +13,15 @@
 #include <gphoto2/gphoto2.h>
 #undef Camera
 #include "helper.h"
+#include "ptp-events.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
+#include <cstring>
+#include <fstream>
+#include <fcntl.h>
+#include <unistd.h>
 #include <thread>
 
 namespace {
@@ -50,8 +56,65 @@ struct Gphoto : Backend {
   CameraAbilitiesList* models = nullptr; // every camera libgphoto2 knows, loaded once
   GPPortInfoList* ports = nullptr;       // the ports as they were when the camera was opened (it keeps a pointer into them)
   GPCamera* cam = nullptr;
-  bool on = false, ram = false, seen = false; // live view wanted; photos go to the computer; a live view frame has arrived
+  bool on = false, ram = false, seen = false, propertyEvents = false; // live view wanted; photos go to the computer; a live view frame has arrived
   int misses = 0, shots = 0;
+
+  bool recoveryWritable(const fs::path& dir) {
+    std::string name = (dir / ".preflight-XXXXXX").string();
+    std::vector<char> tmp(name.begin(), name.end()); tmp.push_back('\0');
+    const int fd = mkstemp(tmp.data());
+    if (fd < 0) return false;
+    const bool ok = ::write(fd, "1", 1) == 1 && ::fsync(fd) == 0;
+    ::close(fd);
+    if (!ok) return false; // retain the probe if storage failed
+    const bool removed = ::unlink(tmp.data()) == 0;
+    const int dfd = ::open(dir.c_str(), O_RDONLY);
+    const bool synced = dfd >= 0 && ::fsync(dfd) == 0;
+    if (dfd >= 0) ::close(dfd);
+    return removed && synced;
+  }
+
+  // A transfer event may already be acknowledged by libgphoto2; preserve it without assigning a shot.
+  bool preserveEvent(const fs::path& dir, const CameraFilePath* event) {
+    std::string name = (dir / "unassigned-event-XXXXXX").string();
+    std::vector<char> tmp(name.begin(), name.end()); tmp.push_back('\0');
+    int evidence = mkstemp(tmp.data());
+    if (evidence < 0) return false;
+    const auto writeAll = [](int fd, const char* data, size_t length) {
+      while (length) {
+        const ssize_t n = ::write(fd, data, length);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        data += n; length -= size_t(n);
+      }
+      return true;
+    };
+    std::string details = "Unassigned camera file event; do not attribute to a shot.\n";
+    if (event) {
+      details += "folder: " + std::string(event->folder, strnlen(event->folder, sizeof event->folder));
+      details += "\nname: " + std::string(event->name, strnlen(event->name, sizeof event->name)) + "\n";
+    } else details += "camera path unavailable\n";
+    const bool recorded = writeAll(evidence, details.data(), details.size()) && ::fsync(evidence) == 0;
+    ::close(evidence);
+    const int dfd = ::open(dir.c_str(), O_RDONLY);
+    const bool dirSynced = dfd >= 0 && ::fsync(dfd) == 0;
+    if (dfd >= 0) ::close(dfd);
+    if (!recorded || !dirSynced || !event || strnlen(event->folder, sizeof event->folder) == sizeof event->folder || strnlen(event->name, sizeof event->name) == sizeof event->name) return false;
+    CameraFile* file = nullptr;
+    if (gp_file_new(&file) < GP_OK) return false;
+    const int fetched = gp_camera_file_get(cam, event->folder, event->name, GP_FILE_TYPE_NORMAL, file, ctx);
+    const char* bytes = nullptr; unsigned long size = 0;
+    const int got = fetched >= GP_OK ? gp_file_get_data_and_size(file, &bytes, &size) : fetched;
+    const std::string target = std::string(tmp.data()) + ".data";
+    const int fd = got >= GP_OK && bytes && size ? ::open(target.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600) : -1;
+    const bool saved = fd >= 0 && writeAll(fd, bytes, size) && ::fsync(fd) == 0;
+    if (fd >= 0) ::close(fd);
+    gp_file_unref(file);
+    const int syncDir = ::open(dir.c_str(), O_RDONLY);
+    const bool synced = syncDir >= 0 && ::fsync(syncDir) == 0;
+    if (syncDir >= 0) ::close(syncDir);
+    return saved && synced;
+  }
 
   ~Gphoto() override {
     close();
@@ -98,28 +161,33 @@ struct Gphoto : Backend {
     close();
     for (auto& s : detect()) {
       if ("gphoto:" + s.model != id) continue;
+      propertyEvents = s.abilities.reserved8 == BOOTH_PTP_EVENT_VERSION;
       GPPortInfo info;
       gp_port_info_list_new(&ports);
       gp_port_info_list_load(ports);
       const int p = gp_port_info_list_lookup_path(ports, s.port.c_str());
       if (p < 0 || gp_port_info_list_get_info(ports, p, &info) < GP_OK) break;
       int r = GP_ERROR;
+      const char* step = "couldn't configure the camera";
       for (int tries = 0; tries < 4; tries++) {
-        gp_camera_new(&cam);
-        gp_camera_set_abilities(cam, s.abilities);
-        gp_camera_set_port_info(cam, info);
-        if ((r = gp_camera_init(cam, ctx)) >= GP_OK) break;
-        gp_camera_unref(cam);
+        r = gp_camera_new(&cam);
+        if (r >= GP_OK) r = gp_camera_set_abilities(cam, s.abilities);
+        if (r >= GP_OK) { step = "couldn't configure the camera USB port"; r = gp_camera_set_port_info(cam, info); }
+        if (r >= GP_OK) { step = "couldn't open the camera"; r = gp_camera_init(cam, ctx); }
+        if (r >= GP_OK) break;
+        if (cam) gp_camera_unref(cam);
         cam = nullptr;
         if (r != GP_ERROR_IO_USB_CLAIM) break;
 #ifdef __APPLE__
+        if (std::getenv("BOOTH_GPHOTO_DIAGNOSTIC") && std::string(std::getenv("BOOTH_GPHOTO_DIAGNOSTIC")) == "1") break;
+        if (id == "gphoto:Canon EOS 5D Mark III") break;
         if (system("/usr/bin/killall ptpcamerad 2>/dev/null")) {} // macOS's camera service holds it: see the top of this file
 #endif
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
       }
       if (r < GP_OK) {
         close();
-        check(r, r == GP_ERROR_IO_USB_CLAIM ? "busy" : "open_failed", r == GP_ERROR_IO_USB_CLAIM ? "another program is using the camera: quit it, or unplug the camera and plug it in again" : "couldn't open the camera");
+        check(r, r == GP_ERROR_IO_USB_CLAIM ? "busy" : "open_failed", r == GP_ERROR_IO_USB_CLAIM ? "another program is using the camera: quit it, or unplug the camera and plug it in again" : step);
       }
       toComputer();
       return;
@@ -134,7 +202,7 @@ struct Gphoto : Backend {
       gp_camera_unref(cam);
     }
     if (ports) gp_port_info_list_free(ports);
-    cam = nullptr, ports = nullptr, on = ram = seen = false, misses = 0;
+    cam = nullptr, ports = nullptr, on = ram = seen = propertyEvents = false, misses = 0;
   }
   GPCamera* need() {
     if (!cam) throw Error("not_connected", "camera not connected");
@@ -235,37 +303,78 @@ struct Gphoto : Backend {
     throw Error("unsupported", "the camera has no such setting");
   }
 
-  // The photo: the camera's shutter, then its JPEG fetched into dir. With RAW + JPEG the camera hands over two files,
-  // the second announced a moment later: the JPEG is the booth's. What went to the camera's memory is cleared from
-  // there; what went to its card stays on the card.
+  // Event diagnostics and capture use the same fail-closed recovery path.
+  void inspectEvents(const fs::path& dir) override {
+    need();
+    if (!recoveryWritable(dir)) throw Error("pre_shutter_safe", "camera recovery storage is not writable; no events were read and no shutter was sent");
+    // Only a quiet queue is classified as safe; other event types may belong to an earlier shot.
+    bool drained = false; int counts[6] = {}, properties = 0, other = 0; const auto started = Clock::now();
+    for (int i = 0; i < 32 && Clock::now() - started < std::chrono::seconds(2); ++i) {
+      CameraEventType type = GP_EVENT_UNKNOWN; void* raw = nullptr;
+      const int result = gp_camera_wait_for_event(cam, 1, &type, &raw, ctx);
+      std::unique_ptr<void, decltype(&free)> data(raw, &free);
+      if (int(type) >= 0 && int(type) < 6) ++counts[int(type)];
+      const bool property = int(type) == BOOTH_PTP_SAFE_PROPERTY_EVENT && propertyEvents && !raw;
+      if (property) ++properties;
+      else if (int(type) < 0 || int(type) >= 6) ++other;
+      fprintf(stderr, "camera preflight: unknown=%d timeout=%d file=%d folder=%d complete=%d changed=%d property=%d other=%d elapsed_ms=%lld\n",
+        counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], properties, other,
+        (long long)std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count());
+      check(result, "capture_uncertain", "could not check pending camera events");
+      if (type == GP_EVENT_TIMEOUT && Clock::now() - started < std::chrono::seconds(2)) { drained = true; break; }
+      if (property) continue;
+      if (type == GP_EVENT_FILE_ADDED) {
+        const bool saved = preserveEvent(dir, static_cast<const CameraFilePath*>(data.get()));
+        throw Error("capture_uncertain", saved ? "an earlier camera file event was saved for reconciliation" : "an earlier camera file event could not be fully saved; recovery evidence retained where possible");
+      }
+      throw Error("capture_uncertain", "an ambiguous camera event needs reconciliation before capture");
+    }
+    if (!drained) throw Error("capture_uncertain", "camera events could not be reconciled");
+  }
+
+  // Accept only the JPEG returned by this capture; later file events cannot safely be attributed to it.
   std::string shoot(const fs::path& dir) override {
     need();
+    CameraAbilities a = {};
+    const bool canonTest = gp_camera_get_abilities(cam, &a) == GP_OK && std::string(a.model) == "Canon EOS 5D Mark III" && propertyEvents;
+    if (canonTest && !recoveryWritable(dir)) throw Error("pre_shutter_safe", "camera recovery storage is not writable");
+    try { if (!canonTest) inspectEvents(dir); }
+    catch (const Error& e) {
+      if (e.code == "pre_shutter_safe") throw;
+      throw Error("pre_shutter_unresolved", e.what());
+    }
     CameraFilePath first;
     check(gp_camera_capture(cam, GP_CAPTURE_IMAGE, &first, ctx), "shot_failed", "the camera didn't take the photo");
     const auto jpeg = [](const CameraFilePath& p) {
       const std::string n = lower(p.name);
       return n.size() > 4 && (n.compare(n.size() - 4, 4, ".jpg") == 0 || (n.size() > 5 && n.compare(n.size() - 5, 5, ".jpeg") == 0));
     };
-    std::vector<CameraFilePath> files = {first};
-    for (auto end = Clock::now() + std::chrono::seconds(5); std::none_of(files.begin(), files.end(), jpeg) && Clock::now() < end;) {
-      CameraEventType type;
-      void* data = nullptr;
-      if (gp_camera_wait_for_event(cam, 200, &type, &data, ctx) < GP_OK) break;
-      if (type == GP_EVENT_FILE_ADDED && data) files.push_back(*static_cast<CameraFilePath*>(data));
-      free(data);
-    }
-    const auto it = std::find_if(files.begin(), files.end(), jpeg);
+    // No safe correlation exists for later FILE_ADDED events: do not guess a JPEG after RAW.
+    if (!jpeg(first)) throw Error("capture_uncertain", "the shutter did not return an attributable JPEG; reconcile the camera files");
+    const auto* it = &first;
     std::string saved;
-    if (it != files.end()) {
+    {
       CameraFile* f = nullptr;
       gp_file_new(&f);
       const fs::path out = dir / ("gphoto-" + std::to_string(++shots) + ".jpg");
       if (gp_camera_file_get(cam, it->folder, it->name, GP_FILE_TYPE_NORMAL, f, ctx) >= GP_OK && gp_file_save(f, out.string().c_str()) >= GP_OK) saved = out.u8string();
       gp_file_unref(f);
     }
-    if (ram) for (auto& p : files) gp_camera_file_delete(cam, p.folder, p.name, ctx);
-    if (it == files.end()) throw Error("no_jpeg", "the camera saved no JPEG: set its image quality to JPEG, or RAW + JPEG");
     if (saved.empty()) throw Error("shot_failed", "the photo couldn't be fetched from the camera");
+    std::ifstream image(saved, std::ios::binary | std::ios::ate);
+    const auto size = image.tellg();
+    unsigned char start[2] = {}, end[2] = {};
+    if (size >= 4) { image.seekg(0); image.read(reinterpret_cast<char*>(start), 2); image.seekg(-2, std::ios::end); image.read(reinterpret_cast<char*>(end), 2); }
+    if (!image || start[0] != 0xff || start[1] != 0xd8 || end[0] != 0xff || end[1] != 0xd9) throw Error("transfer_failed", "the camera JPEG is incomplete");
+    const int fd = ::open(saved.c_str(), O_RDONLY);
+    if (fd < 0) throw Error("capture_uncertain", "camera JPEG saved locally but could not be synced; camera copy not deleted");
+    const int synced = ::fsync(fd); ::close(fd);
+    if (synced != 0) throw Error("capture_uncertain", "camera JPEG saved locally but file sync failed; camera copy not deleted");
+    const int dfd = ::open(dir.c_str(), O_RDONLY);
+    if (dfd < 0) throw Error("capture_uncertain", "camera JPEG saved locally but recovery directory could not be synced; camera copy not deleted");
+    const int dirSynced = ::fsync(dfd); ::close(dfd);
+    if (dirSynced != 0) throw Error("capture_uncertain", "camera JPEG saved locally but recovery directory sync failed; camera copy not deleted");
+    if (ram) gp_camera_file_delete(cam, first.folder, first.name, ctx);
     return saved;
   }
 

@@ -199,15 +199,17 @@ function twoUp(c) {
 }
 
 async function save(c, name) {
-  if (c.original) return booth.savePhoto(name, c.original) // a controlled camera's photo, as the camera took it
+  if (c.original) {
+    const file = await booth.savePhoto(name, c.original)
+    if (c.recoveryId) await booth.camera.acknowledge(c.recoveryId, file).catch(() => {})
+    return file
+  }
   const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.92))
   return booth.savePhoto(name, await blob.arrayBuffer())
 }
 
 // Every session is written to disk as soon as it is captured, so nothing is lost if the booth is closed mid-review.
-async function saveSession({ shots, sheet }) {
-  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
-  for (const [i, s] of shots.entries()) await save(s, `${stamp}_${i + 1}.jpg`)
+async function saveSession({ shots, sheet, stamp }) {
   const file = await save(sheet, `${stamp}.jpg`)
   await booth.logSession({ type: 'session', stamp, shots: shots.length, layout: template.id })
   return { stamp, file }
@@ -222,14 +224,13 @@ async function shoot(request = { sessionId: crypto.randomUUID(), shotId: crypto.
   }
   $('#count').textContent = ''
   const flash = () => { $('#flash').classList.remove('on'); void $('#flash').offsetWidth; $('#flash').classList.add('on') }
-  // A camera the booth controls takes the photo itself. If it can't (busy, out of focus, gone), a frame of its live
-  // view stands in, so the guest still gets a photo.
+  // Never treat a preview frame as a controlled camera's still photo.
   const controlled = Camera.controlled()
+  if (settings.cameraId.startsWith('tether:') && !controlled) throw new Error('Camera disconnected. Reconnect it or choose a webcam in settings.')
   if (controlled) {
     if (settings.noBlink) await AI.openEyes(grab)
     flash()
-    const shot = await Camera.photo().catch(e => console.warn("The camera didn't take the photo:", e))
-    if (shot) return shot
+    return await Camera.photo()
   }
   const webcamShot = async () => (await Camera.webcamProvider.captureStill(request)).image
   const takeFrame = controlled ? grab : webcamShot
@@ -242,16 +243,22 @@ async function startSession() {
   if (screen() !== 'attract') return
   if (!stream || !template) return toast(!stream ? 'No camera found.' : 'No layout available.')
   if (!video.videoWidth) return toast(tr('Camera is starting, try again in a moment.'))
+  if (settings.cameraId.startsWith('tether:') && (await booth.camera.recoveryStatus()).locked)
+    return toast('Camera capture is locked. Open settings to review recovery files.')
+  if (screen() !== 'attract') return
   show('capture')
   frame(true)
   try {
     const shots = [], sessionId = crypto.randomUUID()
+    const stamp = `${new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)}-${sessionId}`
     for (let i = 1; i <= template.shots; i++) {
       $('#status').textContent = template.shots > 1 ? tr('Photo {n} of {total}', { n: i, total: template.shots }) : ''
-      shots.push(await shoot({ sessionId, shotId: `${sessionId}-${i}` }))
+      const shot = await shoot({ sessionId, shotId: `${sessionId}-${i}` })
+      await save(shot, `${stamp}_${i}.jpg`)
+      shots.push(shot)
       if (i < template.shots) await sleep(settings.betweenShots * 1000)
     }
-    current = { shots }
+    current = { shots, stamp }
     await Review.open() // sets current.sheet with the event's default look, so the first save already has it
     current.saved = saveSession(current)
     current.saved.catch(e => toast(`Could not save photos: ${e.message}`))
@@ -384,6 +391,7 @@ async function openSettings() {
   fill(form.cameraId, [['', 'Default camera'], ...(settings.cameraId ? [[settings.cameraId, 'Looking for cameras…']] : [])])
   cameras.then(list => { fill(form.cameraId, [['', 'Default camera'], ...list]); form.cameraId.value = settings.cameraId })
   $('#cameraInfo').textContent = await Camera.info()
+  await refreshCameraRecovery()
   $('#testShot').hidden = !Camera.controlled()
   $('#testShotImg').hidden = true
   fillCamProps() // not waited for: a camera may take a moment to say what it offers
@@ -398,6 +406,25 @@ async function openSettings() {
   showSection()
   if (!$('#settings').open) $('#settings').showModal() // also called to refill the open dialog after switching events
 }
+
+async function refreshCameraRecovery() {
+  const state = await booth.camera.recoveryStatus()
+  $('#cameraRecovery').hidden = !state.locked || !settings.cameraId.startsWith('tether:')
+  if ($('#cameraRecovery').hidden) return
+  $('#cameraRecoveryInfo').textContent = ({
+    idle: 'Capture is locked. Check both recovery folders, the event Originals folder and the camera for the earlier photo. Then start recovery.',
+    disconnect: 'Turn off the same camera and disconnect its USB cable, then turn it on and reconnect it.',
+    reconnect: 'Reconnect and turn on the same camera; wait until live view is ready.',
+    confirm: 'Check the earlier photo and confirm you reconnected the same physical camera.'
+  })[state.phase]
+  $('#cameraRecoveryBegin').disabled = state.phase !== 'idle'
+  $('#cameraRecoveryConfirm').disabled = state.phase !== 'confirm'
+}
+$('#cameraRecoveryFiles').onclick = () => booth.camera.recoveryOpen('profile').catch(e => toast(e.message))
+$('#cameraRecoveryOutput').onclick = () => booth.camera.recoveryOpen('output').catch(e => toast(e.message))
+$('#cameraRecoveryBegin').onclick = () => booth.camera.recoveryBegin().then(refreshCameraRecovery).catch(e => toast(e.message))
+$('#cameraRecoveryConfirm').onclick = () => booth.camera.recoveryConfirm().then(refreshCameraRecovery).catch(e => toast(e.message))
+setInterval(() => { if ($('#settings').open) refreshCameraRecovery().catch(() => {}) }, 1000)
 
 // Sharing over the local network: what guests' phones need, and whether this computer is reachable right now.
 const SHARE_HELP = "Guests scan a QR code on the booth and get their photo from this computer: nothing goes online. Their phones must be on the same Wi-Fi as it (a venue's guest Wi-Fi often keeps devices apart: your own router or this computer's hotspot always works). The links work while the app is open."

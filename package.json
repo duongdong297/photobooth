@@ -46,6 +46,7 @@
       "setup.js",
       "webcam-provider.js",
       "cameras.js",
+      "camera-recovery.js",
       "local-share.js",
       "i18n.js",
       "guests.js",

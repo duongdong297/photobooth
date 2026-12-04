@@ -154,7 +154,7 @@ ipcMain.handle('images:list', async (_e, kind) => {
   const s = await readSettings(), own = kind === 'own'
   const dir = own ? s.attractOwn && (await Events.dir(s)) : ['stickerDir', 'backgroundDir', 'swapDir', 'attractDir'].includes(kind) && s[kind]
   if (!dir) return []
-  const names = (await fs.readdir(dir, { withFileTypes: true }).catch(() => [])).filter(f => f.isFile() && (own ? /^\d{8}-\d{6}\.jpg$/ : /\.(png|webp|gif|jpe?g)$/i).test(f.name)).map(f => f.name).sort()
+  const names = (await fs.readdir(dir, { withFileTypes: true }).catch(() => [])).filter(f => f.isFile() && (own ? /^\d{8}-\d{6}(?:-[0-9a-f-]{36})?\.jpg$/i : /\.(png|webp|gif|jpe?g)$/i).test(f.name)).map(f => f.name).sort()
   return Promise.all((own ? names.reverse().slice(0, 12) : names.slice(0, 60)).map(f => dataUrl(path.join(dir, f))))
 })
 // The active event's .cube colour presets (extra looks, see fx.js), as text. A 65-point table is about 8 MB of it.
@@ -173,7 +173,30 @@ ipcMain.handle('camera:open', (e, id) => {
   return Cameras.open(String(id), jpeg => send('camera:frame', jpeg), s => send('camera:state', s))
 })
 ipcMain.handle('camera:close', () => Cameras.close())
-ipcMain.handle('camera:shoot', () => Cameras.shoot())
+ipcMain.handle('camera:recovery-status', () => Cameras.recoveryStatus())
+ipcMain.handle('camera:recovery-begin', () => Cameras.beginRecovery())
+ipcMain.handle('camera:recovery-open', async (_e, which) => {
+  if (!['profile', 'output'].includes(which)) throw new Error('Invalid recovery folder')
+  const dir = which === 'profile' ? Cameras.recoveryDirectory() : path.join((await readSettings()).outputDir, '.camera-recovery')
+  await fs.mkdir(dir, { recursive: true })
+  const error = await shell.openPath(dir); if (error) throw new Error(error)
+})
+ipcMain.handle('camera:recovery-confirm', async () => {
+  if (!Cameras.canReconcile()) throw new Error('Disconnect and reconnect the selected camera first')
+  const r = await dialog.showMessageBox(win, {
+    type: 'warning', message: 'Confirm camera recovery',
+    detail: 'Only continue after checking both recovery folders, the event Originals folder, and the camera for the earlier photo and pending transfers. This app detects USB reconnection but cannot verify a power cycle or distinguish bodies of the same model. Confirm you powered off and reconnected the same physical camera. Earlier files and a copy of the lock will be kept. New ambiguous events can still block capture.',
+    checkboxLabel: 'I checked the outcome and powered off and reconnected the same camera', checkboxChecked: false,
+    buttons: ['Continue', 'Cancel'], defaultId: 1, cancelId: 1
+  })
+  if (r.response !== 0 || !r.checkboxChecked) return false
+  await Cameras.reconcile(); return true
+})
+ipcMain.handle('camera:shoot', async () => Cameras.shoot((await readSettings()).outputDir))
+ipcMain.handle('camera:ack', async (_e, id, file) => {
+  const settings = await readSettings()
+  return Cameras.ack(id, file, path.join(await Events.dir(settings, false), 'Originals'), settings.outputDir)
+})
 ipcMain.handle('camera:focus', () => Cameras.focus())
 ipcMain.handle('camera:live', (_e, on) => Cameras.live(!!on))
 ipcMain.handle('camera:status', () => Cameras.status())
@@ -241,7 +264,7 @@ ipcMain.handle('photo:save', async (_e, name, data) => {
   const dir = path.join(await Events.dir(await readSettings()), kind)
   await fs.mkdir(dir, { recursive: true })
   const file = path.join(dir, name)
-  await fs.writeFile(file, Buffer.from(data))
+  await fs.writeFile(file, Buffer.from(data), { flush: true })
   return file
 })
 ipcMain.handle('printers:list', async () => (await win.webContents.getPrintersAsync()).map(p => ({ name: p.name, displayName: p.displayName })))
