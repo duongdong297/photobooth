@@ -1,0 +1,93 @@
+name: macOS arm64 test release
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'duongdong297/photobooth' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'test/macos-arm64-release'
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: mkdir -p artifacts/macos
+      - run: npm ci
+      - run: npm test
+      - name: Build pinned libgphoto2 and helper
+        run: |
+          set -o pipefail
+          npm run build:gphoto 2>&1 | tee artifacts/macos/gphoto-build.log
+          npm run build 2>&1 | tee artifacts/macos/build.log
+      - name: Package arm64 and verify signature and contents
+        run: |
+          set -euo pipefail
+          npx electron-builder --mac --arm64 --dir --publish never 2>&1 | tee artifacts/macos/package.log
+          app='dist/mac-arm64/Open Photo Booth.app'
+          test -f "$app/Contents/Resources/camera-helper/bin/gphoto/camlibs/ptp2.so"
+          test -f "$app/Contents/Resources/camera-helper/bin/gphoto/iolibs/usb1.so"
+          test ! -e "$app/Contents/Resources/event-layout"
+          test ! -e "$app/Contents/Resources/camera-helper/bin/gphoto/test-iolibs"
+          codesign --verify --deep --strict --verbose=2 "$app" 2>&1 | tee artifacts/macos/signature.log
+          codesign -dv "$app" 2>&1 | tee -a artifacts/macos/signature.log
+          shasum -a 256 "$app/Contents/Resources/camera-helper/bin/camera-helper" "$app/Contents/Resources/camera-helper/bin/gphoto/camlibs/ptp2.so" "$app/Contents/Resources/camera-helper/bin/gphoto/iolibs/usb1.so" | tee artifacts/macos/helper-hashes.txt
+          npx asar list "$app/Contents/Resources/app.asar" > artifacts/macos/contents.txt
+          if grep -iE '4_img_ntt|user-data|session\.json' artifacts/macos/contents.txt; then echo 'Unexpected private-data path in bundle' >&2; exit 1; fi
+      - name: Packaged GUI smoke and relaunch with simulated camera
+        run: |
+          set -euo pipefail
+          export BOOTH_APP="$PWD/dist/mac-arm64/Open Photo Booth.app/Contents/MacOS/Open Photo Booth"
+          node e2e.mjs artifacts/macos/demo 2>&1 | tee artifacts/macos/e2e.log
+          node e2e.mjs artifacts/macos/relaunch 2>&1 | tee artifacts/macos/relaunch.log
+      - name: Create release zip
+        run: |
+          set -euo pipefail
+          ditto -c -k --sequesterRsrc --keepParent 'dist/mac-arm64/Open Photo Booth.app' artifacts/macos/Open-Photo-Booth-0.5.0-mac-arm64.zip
+          cd artifacts/macos
+          shasum -a 256 Open-Photo-Booth-0.5.0-mac-arm64.zip > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-arm64-installer
+          path: |
+            artifacts/macos/Open-Photo-Booth-0.5.0-mac-arm64.zip
+            artifacts/macos/SHA256SUMS.txt
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: macos-arm64-smoke
+          path: artifacts/macos/
+          if-no-files-found: warn
+  publish:
+    needs: build
+    if: github.event_name == 'pull_request' && github.repository == 'duongdong297/photobooth' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'test/macos-arm64-release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: macos-arm64-installer
+          path: installer
+      - name: Publish one pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TEST_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          tag=v0.5.0-macos-arm64-test
+          if gh release view "$tag" >/dev/null 2>&1; then echo 'Release exists; refusing overwrite' >&2; exit 1; fi
+          existing=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq 'length')
+          if [ "$existing" -ne 0 ]; then echo 'Tag exists; refusing reuse' >&2; exit 1; fi
+          (cd installer && sha256sum -c SHA256SUMS.txt)
+          printf '%s\n' "Experimental macOS Apple Silicon build from $TEST_SHA." 'Ad-hoc signed, not notarized; macOS may block first launch.' 'Canon 5D Mark III worked with an earlier test build; this release has not been tested with physical hardware.' 'Camera operation and recovery remain experimental; test before an event.' > notes.txt
+          gh release create "$tag" installer/Open-Photo-Booth-0.5.0-mac-arm64.zip installer/SHA256SUMS.txt --target "$TEST_SHA" --title 'macOS Apple Silicon test' --notes-file notes.txt --prerelease --latest=false
+          mkdir verify
+          gh release download "$tag" --dir verify
+          (cd verify && sha256sum -c SHA256SUMS.txt)
