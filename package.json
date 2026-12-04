@@ -50,6 +50,7 @@
       "cameras.js",
       "digicamcontrol.js",
       "camera-recovery.js",
+      "session-files.js",
       "local-share.js",
       "i18n.js",
       "guests.js",

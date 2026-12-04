@@ -251,6 +251,7 @@ async function startSession() {
   try {
     const shots = [], sessionId = crypto.randomUUID()
     const stamp = `${new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)}-${sessionId}`
+    await booth.beginPhotoSession(stamp, template.shots)
     for (let i = 1; i <= template.shots; i++) {
       $('#status').textContent = template.shots > 1 ? tr('Photo {n} of {total}', { n: i, total: template.shots }) : ''
       const shot = await shoot({ sessionId, shotId: `${sessionId}-${i}` })
@@ -418,7 +419,7 @@ async function refreshCameraRecovery() {
   $('#cameraRecovery').hidden = !state.locked || !settings.cameraId.startsWith('tether:')
   if ($('#cameraRecovery').hidden) return
   $('#cameraRecoveryInfo').textContent = ({
-    idle: 'Capture is locked. Check both recovery folders, the event Originals folder and the camera for the earlier photo. Then start recovery.',
+    idle: 'Capture is locked. Check both recovery folders, the event session and Originals folders and the camera for the earlier photo. Then start recovery.',
     disconnect: 'Turn off the same camera and disconnect its USB cable, then turn it on and reconnect it.',
     reconnect: 'Reconnect and turn on the same camera; wait until live view is ready.',
     confirm: 'Check the earlier photo and confirm you reconnected the same physical camera.'

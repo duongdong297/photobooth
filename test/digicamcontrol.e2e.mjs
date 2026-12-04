@@ -49,7 +49,7 @@ try {
   assert.equal(shots, 4, 'one trigger per photo')
   const files = (await fs.readdir(output, { recursive: true })).filter(f => f.endsWith('.jpg'))
   assert.equal(files.length, 5, 'four originals plus composite')
-  const originals = files.filter(f => /_[1-4]\.jpg$/.test(f)).sort(); assert.equal(originals.length, 4)
+  const originals = files.filter(f => /^[1-4]\.jpg$/.test(path.basename(f))).sort(); assert.equal(originals.length, 4)
   for (let i = 0; i < 4; i++) assert.deepEqual(await fs.readFile(path.join(output, originals[i])), expected[i])
   await fs.writeFile(path.join(demo, 'dcc-review.png'), Buffer.from((await cdp('Page.captureScreenshot', { format: 'png' })).data, 'base64'))
   console.log('DCC fake HTTP GUI: four triggers, four byte-identical originals and composite ok')
