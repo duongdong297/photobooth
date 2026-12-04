@@ -10,6 +10,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -49,3 +51,37 @@ jobs:
           name: windows-x64-smoke
           path: artifacts/windows-smoke/
           if-no-files-found: warn
+  publish-test:
+    needs: smoke
+    if: github.event_name == 'pull_request' && github.repository == 'duongdong297/photobooth' && github.event.pull_request.number == 4 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'test/windows-digicamcontrol'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: windows-x64-installer
+          path: installer
+      - name: Publish one Windows test pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TEST_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v0.5.0-dcc-test
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite." >&2
+            exit 1
+          fi
+          existing=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq 'length')
+          if [ "$existing" -ne 0 ]; then
+            echo "Tag already exists; refusing to reuse it." >&2
+            exit 1
+          fi
+          mapfile -t files < <(find installer -maxdepth 1 -type f -name 'Open-Photo-Booth-*-win-x64.exe')
+          if [ "${#files[@]}" -ne 1 ]; then echo 'Expected one installer' >&2; exit 1; fi
+          sha256sum "${files[0]}" | sed 's|installer/||' > installer/SHA256SUMS.txt
+          printf '%s\n' "Experimental Windows x64 test, built from $TEST_SHA." 'Canon 5D Mark III and digiCamControl on Windows have not been tested with hardware.' 'Start the local digiCamControl Web Server on 127.0.0.1:5513, then select the digiCamControl service in Camera settings.' 'The macOS test build remains separate.' > notes.txt
+          gh release create "$tag" "${files[0]}" installer/SHA256SUMS.txt --target "$TEST_SHA" --title 'Windows digiCamControl test' --notes-file notes.txt --prerelease --latest=false
