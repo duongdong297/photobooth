@@ -73,9 +73,9 @@ void frame(const void* jpeg, size_t n) { frames++; if (!probing) send(1, jpeg, n
 // It can be unplugged and plugged back in, crash, or hang on the next shot.
 struct Sim : Backend {
   std::string view; fs::path photo;
-  bool plugged = true, on = false, opened = false, hang = false;
+  bool plugged = true, on = false, opened = false, hang = false, hangAfterTrigger = false, incomplete = false, staleEvent = false, preflightReject = false;
   Clock::time_point last;
-  int shots = 0;
+  int shots = 0, triggers = 0, failAfter = -1;
   // Its settings behave like a camera's: in Auto the camera picks ISO, shutter and aperture itself.
   std::vector<Prop> settings = {
     {"mode", {"Auto", "P (program auto)", "A (aperture priority)", "S (shutter priority)", "M (manual)"}, 0, true},
@@ -122,10 +122,21 @@ struct Sim : Backend {
   }
   std::string shoot(const fs::path& dir) override {
     if (!opened || !plugged) throw Error("not_connected", "camera not connected");
+    if (std::getenv("BOOTH_CANON_TEST_SEQUENCE") && on) throw Error("test_sequence", "preview was not paused before capture");
+    if (preflightReject) { preflightReject = false; throw Error("pre_shutter_safe", "simulated recovery storage unavailable; no events were read and no shutter was sent"); }
+    rejectStaleFile(staleEvent);
+    if (failAfter == 0) { failAfter = -1; throw Error("simulated_failure", "simulated capture failure"); }
+    if (failAfter > 0) --failAfter;
+    ++triggers;
+    if (hangAfterTrigger) { std::ofstream(dir / "sim-triggered-hang").put('1'); while (true) std::this_thread::sleep_for(std::chrono::hours(1)); }
     while (hang) std::this_thread::sleep_for(std::chrono::hours(1));
     std::this_thread::sleep_for(std::chrono::milliseconds(300)); // focus and shutter
     fs::path out = dir / ("sim-" + std::to_string(++shots) + ".jpg");
-    fs::copy_file(photo, out, fs::copy_options::overwrite_existing);
+    if (incomplete) {
+      incomplete = false;
+      std::ifstream in(photo, std::ios::binary); std::ofstream file(out, std::ios::binary);
+      char bytes[128]; in.read(bytes, sizeof bytes); file.write(bytes, in.gcount());
+    } else fs::copy_file(photo, out, fs::copy_options::overwrite_existing);
     return out.u8string();
   }
   void sim(const std::string& what) override {
@@ -133,6 +144,12 @@ struct Sim : Backend {
     else if (what == "plug") plugged = true;
     else if (what == "crash") std::abort();
     else if (what == "hang") hang = true;
+    else if (what == "hang-after-trigger") hangAfterTrigger = true;
+    else if (what == "fail-after-one") failAfter = 1;
+    else if (what == "incomplete-next") incomplete = true;
+    else if (what == "preflight-reject") preflightReject = true;
+    else if (what == "stale-event") staleEvent = true;
+    else if (what == "clear-events") staleEvent = false;
   }
 };
 
@@ -204,13 +221,16 @@ static void handle(const std::string& line) {
       int index = -1;
       a >> key >> index;
       open().setProp(key, index);
-    } else if (op == "shoot") extra = ",\"file\":" + quote(open().shoot(dir));
+    } else if (op == "events" && std::getenv("BOOTH_GPHOTO_DIAGNOSTIC") && std::string(std::getenv("BOOTH_GPHOTO_DIAGNOSTIC")) == "1") open().inspectEvents(dir);
+    else if (op == "shoot" && std::getenv("BOOTH_GPHOTO_DIAGNOSTIC") && std::string(std::getenv("BOOTH_GPHOTO_DIAGNOSTIC")) == "1") throw Error("bad_op", "capture disabled during event diagnostics");
+    else if (op == "shoot") extra = ",\"file\":" + quote(open().shoot(dir));
     else if (op == "close") { if (current) current->close(); current = nullptr; }
     else if (op == "sim") {
-      Backend* sim = nullptr;
-      for (auto& b : backends) if (dynamic_cast<Sim*>(b.get())) sim = b.get();
+      Sim* sim = nullptr;
+      for (auto& b : backends) if (auto* found = dynamic_cast<Sim*>(b.get())) sim = found;
       if (!sim) throw Error("bad_op", "no simulated camera");
-      sim->sim(arg);
+      if (arg == "stats") extra = ",\"shots\":" + std::to_string(sim->shots) + ",\"triggers\":" + std::to_string(sim->triggers) + ",\"dir\":" + quote(dir.u8string()) + ",\"lastExists\":" + (fs::exists(dir / ("sim-" + std::to_string(sim->shots) + ".jpg")) ? "true" : "false");
+      else sim->sim(arg);
     } else throw Error("bad_op", "unknown command: " + op);
     json("{\"id\":" + std::to_string(id) + ",\"ok\":true" + extra + "}");
   } catch (const Error& e) {

@@ -8,7 +8,7 @@ const Camera = (() => {
   const webcamProvider = createWebcamProvider({ mediaDevices: navigator.mediaDevices, video, createCanvas: canvas, isMirrored: () => settings.mirror })
   const PIXELS = 3840 * 2160 // a camera photo is edited at up to 4K's size; the camera's file is saved as it is
   const live = document.createElement('canvas'), ctx = live.getContext('2d')
-  let tether = null, lost = false, decoding = false, frameIn = null
+  let tether = null, lost = false, decoding = false, frameIn = null, connectionError = ''
 
   booth.onCameraFrame(async jpeg => {
     if (!tether || decoding) return // frames that come in while one is still being decoded are dropped
@@ -23,7 +23,9 @@ const Camera = (() => {
   })
   booth.onCameraState(s => {
     lost = s === 'lost'
-    toast(lost ? 'The camera is disconnected. Check its cable and battery. The booth uses the webcam meanwhile.' : 'The camera is back.')
+    const notice = document.querySelector('#toast')
+    if (!(notice.classList.contains('on') && notice.textContent.includes('shutter outcome')))
+      toast(lost ? 'Camera disconnected. Reconnect it or choose a webcam in settings.' : 'The camera is back.')
     startCamera()
   })
 
@@ -49,21 +51,32 @@ const Camera = (() => {
           await booth.camera.open(id)
           tether = id
           lost = false
-        } catch {
-          toast("Couldn't find the camera. Check it's on and plugged in. The booth uses the webcam meanwhile.")
+          connectionError = ''
+          if ((await booth.camera.recoveryStatus()).locked) toast('Camera capture is locked. Open settings to review recovery files.')
+        } catch (error) {
+          const detail = String(error?.message || error || 'Unknown connection error').replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')
+          connectionError = `Camera connection failed: ${detail}`
+          const info = document.querySelector('#cameraInfo')
+          if (info) info.textContent = connectionError
+          toast(`${connectionError}. The booth uses the webcam meanwhile.`)
           return webcam('')
         }
       }
       if (!lost) {
         try {
           await nextFrame()
+          connectionError = ''
           return live.captureStream()
         } catch {
-          toast('The camera sends no picture. Check it\'s switched on. The booth uses the webcam meanwhile.')
+          connectionError = 'Camera opened, but no live-view frame arrived within 10 seconds.'
+          const info = document.querySelector('#cameraInfo')
+          if (info) info.textContent = connectionError
+          toast(`${connectionError} The booth uses the webcam meanwhile.`)
         }
       }
       return webcam('')
     }
+    connectionError = ''
     close()
     return webcam(id)
   }
@@ -87,7 +100,7 @@ const Camera = (() => {
   // A photo with the camera's own shutter, as a canvas of up to 4K's size, mirrored like the preview if the event asks.
   // The camera's file comes along as .original, which is what gets saved (see save() in app.js), never mirrored.
   async function photo() {
-    const jpeg = await booth.camera.shoot()
+    const { jpeg, recoveryId } = await booth.camera.shoot().catch(e => { throw new Error(e.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')) })
     const img = await createImageBitmap(new Blob([jpeg], { type: 'image/jpeg' }))
     const k = Math.min(1, Math.sqrt(PIXELS / (img.width * img.height)))
     const c = canvas(Math.round(img.width * k), Math.round(img.height * k)), x = c.getContext('2d')
@@ -96,6 +109,7 @@ const Camera = (() => {
     c.camera = { width: img.width, height: img.height }
     img.close()
     c.original = jpeg
+    c.recoveryId = recoveryId
     return c
   }
 
@@ -122,6 +136,7 @@ const Camera = (() => {
 
   // What the camera in use delivers, for the settings: a webcam below Full HD makes soft prints.
   async function info() {
+    if (connectionError) return connectionError
     const w = video.videoWidth, h = video.videoHeight
     if (!w) return 'No camera in use.'
     if (controlled()) {

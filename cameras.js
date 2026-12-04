@@ -9,6 +9,8 @@ const { spawn } = require('node:child_process')
 const fs = require('node:fs/promises')
 const os = require('node:os')
 const path = require('node:path')
+const { randomUUID } = require('node:crypto')
+const { createCameraRecovery } = require('./camera-recovery')
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 const EXE = process.platform === 'win32' ? 'camera-helper.exe' : 'camera-helper'
@@ -17,10 +19,13 @@ const TIMEOUT = Number(process.env.BOOTH_CAMERA_TIMEOUT) || 15000 // for any ans
 // Looking for cameras is the SDKs' slow step (nearly 2 s with nothing plugged in, more on a busy computer), so a
 // shortened TIMEOUT doesn't apply to it: a list cut short would come back empty.
 const LOOK = Math.max(TIMEOUT, 15000)
-const dir = path.join(os.tmpdir(), `booth-camera-${process.pid}`) // the camera's photos, until the page has them
+const dir = path.join(os.tmpdir(), `booth-camera-${process.pid}`) // simulated preview only
+const recoveryRoot = path.join(app.getPath('userData'), 'camera-recovery')
+const recovery = createCameraRecovery(recoveryRoot)
 
 let helper = null, calls = new Map(), seq = 0
-let want = null // the camera the page has open: { id, frame, state, ready }
+let taking = false, uncertain = false, generation = 0, shuttingDown = false, closing = null
+let want = null, challenge = null // the camera the page has open: { id, frame, state, ready }
 
 // The simulated camera's pictures: its live view at 1024 px wide, and photos at 20 megapixels. Made once.
 let simmed
@@ -37,37 +42,45 @@ async function makeSimFiles() {
 async function start() {
   if (helper) return helper
   await fs.mkdir(dir, { recursive: true })
-  const args = ['--dir', dir, ...(process.env.BOOTH_SIM_CAMERA ? ['--sim', ...(await simFiles())] : [])]
+  const sim = process.env.BOOTH_SIM_CAMERA ? await simFiles() : []
+  const workDir = path.join(recoveryRoot, randomUUID())
+  await fs.mkdir(workDir, { recursive: true })
   if (helper) return helper // started meanwhile
+  const args = ['--dir', workDir, ...(sim.length ? ['--sim', ...sim] : [])]
   const p = (helper = spawn(bin(), args, { stdio: ['pipe', 'pipe', 'inherit'] }))
+  p.workDir = workDir
   let buf = Buffer.alloc(0)
   p.stdout.on('data', d => {
     buf = Buffer.concat([buf, d])
     while (buf.length >= 5 && buf.length >= 5 + buf.readUInt32BE(0)) {
       const n = buf.readUInt32BE(0), kind = buf[4], body = buf.subarray(5, 5 + n)
       buf = buf.subarray(5 + n)
-      if (kind === 1) { if (want?.ready) want.frame(body) } else message(JSON.parse(body))
+      if (kind === 1) { if (helper === p && want?.ready) want.frame(body) } else message(JSON.parse(body), p)
     }
   })
   p.on('error', () => {}) // not built (or not for this platform): 'exit' follows
   p.on('exit', () => {
     if (helper === p) helper = null
-    for (const c of calls.values()) c.reject(new Error('camera-helper stopped'))
-    calls.clear()
-    if (want) lost()
+    for (const [id, c] of calls) if (c.proc === p) { clearTimeout(c.timer); calls.delete(id); c.reject(new Error('camera-helper stopped')) }
+    if (!shuttingDown && helper === null && want) lost()
   })
   p.stdin.on('error', () => {})
   return p
 }
 
-function message(m) {
+function message(m, proc) {
+  if (helper !== proc) return
   if (m.event === 'lost') return lost()
   const c = calls.get(m.id)
-  if (!c) return
+  if (!c || c.proc !== proc) return
   calls.delete(m.id)
   clearTimeout(c.timer)
   if (m.ok) c.resolve(m)
-  else c.reject(Object.assign(new Error(m.message), { code: m.error }))
+  else {
+    const error = Object.assign(new Error(m.message), { code: m.error })
+    Object.defineProperty(error, 'proc', { value: proc })
+    c.reject(error)
+  }
 }
 
 // One command to the helper. One that isn't answered in time means the helper is stuck: it's stopped (and started again
@@ -76,8 +89,8 @@ async function call(op, arg = '', ms = TIMEOUT) {
   const p = await start()
   return new Promise((resolve, reject) => {
     const id = ++seq
-    const timer = setTimeout(() => { calls.delete(id); reject(new Error(`camera-helper didn't answer ${op}`)); p.kill('SIGKILL') }, ms)
-    calls.set(id, { resolve, reject, timer })
+    const timer = setTimeout(() => { calls.delete(id); reject(Object.assign(new Error(`camera-helper didn't answer ${op}`), { code: 'TIMEOUT' })); p.kill('SIGKILL') }, ms)
+    calls.set(id, { resolve: value => { Object.defineProperty(value, 'proc', { value: p }); resolve(value) }, reject, timer, proc: p })
     p.stdin.write(`${id} ${op} ${arg}\n`)
   })
 }
@@ -88,13 +101,21 @@ async function lost() {
   if (!want?.ready) return
   const w = want
   w.ready = false
+  if (challenge?.owner === w) challenge.lossObserved = true
+  generation++
+  uncertain = true
+  await recovery.begin().catch(() => {})
+  if (want !== w) return
   w.state('lost')
   while (want === w) {
     await sleep(2000)
     if (want !== w) return
     try {
       const { cameras } = await call('list', '', LOOK)
-      if (!cameras.some(c => `tether:${c.id}` === w.id)) continue
+      if (!cameras.some(c => `tether:${c.id}` === w.id)) {
+        if (challenge?.owner === w && challenge.lossObserved) challenge.detached = true
+        continue
+      }
       await call('open', w.id.slice(7))
       await call('live', '1')
       if (want !== w) return call('close').catch(() => {})
@@ -116,22 +137,97 @@ async function list() {
 async function open(id, frame, state) {
   await close()
   if (!id.startsWith('tether:')) throw new Error('camera not found')
-  await call('open', id.slice(7))
-  await call('live', '1')
+  const epoch = generation
+  if (!(await recovery.claim()) || await recovery.hasUncertain()) uncertain = true
+  if (epoch !== generation) throw new Error('Camera connection was canceled')
+  try { await call('open', id.slice(7)) } catch (e) { throw new Error(`Camera open failed: ${e.message}`) }
+  if (epoch !== generation) throw new Error('Camera connection was canceled')
+  try { await call('live', '1') } catch (e) { throw new Error(`Enable live view failed: ${e.message}`) }
+  if (epoch !== generation) throw new Error('Camera connection was canceled')
   want = { id, frame, state, ready: true }
 }
 
 async function close() {
+  if (closing) return closing
+  generation++
   if (!want) return
   want = null
-  await call('close').catch(() => {})
+  challenge = null
+  if (taking) {
+    uncertain = true
+    await recovery.begin().catch(() => {})
+    helper?.kill('SIGKILL')
+    return
+  }
+  closing = (async () => {
+    try {
+      await call('close')
+      if (!uncertain) await recovery.clearSession()
+    } catch { uncertain = true }
+  })()
+  try { await closing } finally { closing = null }
 }
 
-async function shoot() {
+async function shoot(outputDir) {
+  if (taking) throw Object.assign(new Error('Camera is busy.'), { code: 'DEVICE_BUSY' })
+  if (uncertain) throw Object.assign(new Error('The previous shutter outcome is unknown; reconcile it before another capture.'), { code: 'CAPTURE_UNCERTAIN' })
   if (!want?.ready) throw new Error('camera not connected')
-  const { file } = await call('shoot')
-  try { return await fs.readFile(file) } finally { fs.rm(file, { force: true }) }
+  const owner = want, epoch = generation
+  const canonTest = owner.id === 'tether:gphoto:Canon EOS 5D Mark III' || (owner.id === 'tether:sim' && process.env.BOOTH_CANON_TEST_SEQUENCE === '1')
+  let paused = false
+  taking = true
+  try {
+    await recovery.begin() // survives a crash after the shutter is sent
+    if (owner !== want || !owner.ready || epoch !== generation) throw new Error('Camera disconnected before shutter')
+    if (canonTest) { await call('live', '0'); paused = true }
+    const { file, proc } = await call('shoot', '', owner.id === 'tether:gphoto:Canon EOS 5D Mark III' ? 60000 : TIMEOUT)
+    if (owner !== want || !owner.ready || epoch !== generation || helper !== proc) throw new Error('Stale camera reply after disconnect')
+    if (typeof file !== 'string' || path.dirname(path.resolve(file)) !== path.resolve(proc.workDir)) throw new Error('Invalid camera transfer path')
+    const stat = await fs.lstat(file)
+    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Invalid camera transfer file')
+    const jpeg = await fs.readFile(file)
+    if (jpeg.length < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8 || jpeg.at(-2) !== 0xff || jpeg.at(-1) !== 0xd9) throw new Error('Incomplete camera JPEG transfer')
+    const recoveryId = await recovery.stage(file, outputDir, jpeg)
+    if (owner !== want || !owner.ready || epoch !== generation || helper !== proc) throw new Error('Camera disconnected during transfer')
+    await recovery.resolved()
+    return { jpeg, recoveryId }
+  } catch (error) {
+    if (error.code === 'pre_shutter_unresolved' && error.proc === helper && owner === want && owner.ready && epoch === generation) {
+      uncertain = true
+      throw Object.assign(new Error(`No shutter was sent for this attempt. An earlier camera event still needs reconciliation. ${error.message}`), { code: 'CAPTURE_UNCERTAIN' })
+    }
+    if (error.code === 'pre_shutter_safe' && error.proc === helper && owner === want && owner.ready && epoch === generation && !uncertain) {
+      let cleared = false
+      try { await recovery.resolved(); cleared = true } catch {}
+      if (cleared && error.proc === helper && owner === want && owner.ready && epoch === generation && !uncertain)
+        throw Object.assign(new Error(`No shutter was sent. ${error.message}`), { code: 'PRE_SHUTTER_SAFE' })
+      if (cleared) await recovery.begin().catch(() => {})
+    }
+    uncertain = true
+    throw Object.assign(new Error(`Camera capture failed or timed out; the shutter outcome may be unknown. Reconcile the camera before trying again. ${error.message}`), { code: 'CAPTURE_UNCERTAIN' })
+  } finally {
+    if (paused && owner === want && owner.ready && epoch === generation && helper) await call('live', '1').catch(() => {})
+    taking = false
+  }
 }
+const ack = (id, file, originalDir, outputDir) => recovery.ack(id, file, originalDir, outputDir)
+const recoveryStatus = () => ({ locked: uncertain, phase: !challenge ? 'idle' : !challenge.detached ? 'disconnect' : !want?.ready ? 'reconnect' : 'confirm' })
+function beginRecovery() {
+  if (!uncertain || taking || !want?.ready) throw new Error('Select and connect the locked camera first')
+  challenge = { owner: want, lossObserved: false, detached: false }
+  return recoveryStatus()
+}
+function canReconcile() { return !!(uncertain && !taking && challenge?.detached && challenge.owner === want && want?.ready) }
+async function reconcile() {
+  if (!canReconcile()) throw new Error('Disconnect and reconnect the selected camera before confirming')
+  const owner = want, epoch = generation, currentChallenge = challenge
+  try {
+    await recovery.archiveUncertain(owner.id)
+    if (owner !== want || epoch !== generation || challenge !== currentChallenge || !canReconcile()) throw new Error('Camera changed during reconciliation')
+    uncertain = false; challenge = null
+  } catch (e) { uncertain = true; await recovery.begin().catch(() => {}); throw e }
+}
+const recoveryDirectory = () => recoveryRoot
 
 const ready = () => { if (!want?.ready) throw new Error('camera not connected') }
 async function focus() { ready(); await call('focus') }
@@ -149,8 +245,23 @@ async function set(key, index) {
 }
 
 // Tests only (the simulated camera): unplug, plug, crash or hang.
-const sim = what => call('sim', what)
+const sim = async what => {
+  if (what === 'reconcile' && process.env.BOOTH_SIM_CAMERA) {
+    if (closing) await closing
+    await recovery.resolved().catch(e => { if (e.code !== 'ENOENT') throw e })
+    await recovery.clearSession().catch(e => { if (e.code !== 'ENOENT') throw e })
+    if (want) await recovery.claim()
+    uncertain = false; return {}
+  }
+  return call('sim', what)
+}
 
-app.on('will-quit', () => { helper?.stdin.end(); fs.rm(dir, { recursive: true, force: true }) }) // the helper lets go of the camera and exits
+app.on('before-quit', event => {
+  if (shuttingDown || (!want && !closing)) return
+  event.preventDefault()
+  shuttingDown = true
+  close().finally(() => app.quit())
+})
+app.on('will-quit', () => { shuttingDown = true; helper?.stdin.end(); fs.rm(dir, { recursive: true, force: true }) }) // the helper lets go of the camera and exits
 
-module.exports = { list, open, close, shoot, focus, live, status, props, set, sim }
+module.exports = { list, open, close, shoot, ack, focus, live, status, props, set, sim, recoveryStatus, beginRecovery, canReconcile, reconcile, recoveryDirectory }
