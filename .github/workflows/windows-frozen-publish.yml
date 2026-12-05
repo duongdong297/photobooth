@@ -40,7 +40,8 @@ jobs:
           if [ "${#files[@]}" -ne 1 ]; then echo 'Expected one installer' >&2; exit 1; fi
           sha256sum "${files[0]#./}" > SHA256SUMS.txt
           printf '%s\n' 'Experimental Windows x64 build from source f298ea72fbd16d7eaf12efa476a3966fdfd5074a.' 'Windows fake webcam and digiCamControl simulation passed; Canon and digiCamControl hardware on Windows have not been tested.' 'Start the local digiCamControl Web Server at 127.0.0.1:5513 and select digiCamControl service in Camera settings.' 'The macOS test app is available separately on the developer machine.' > notes.txt
-          gh release create "$tag" "${files[0]}" SHA256SUMS.txt --target f298ea72fbd16d7eaf12efa476a3966fdfd5074a --title 'Windows frozen test' --notes-file notes.txt --prerelease --latest=false
+          gh api --method POST "repos/$GH_REPO/git/refs" -f "ref=refs/tags/$tag" -f sha=f298ea72fbd16d7eaf12efa476a3966fdfd5074a >/dev/null
+          gh release create "$tag" "${files[0]}" SHA256SUMS.txt --verify-tag --title 'Windows frozen test' --notes-file notes.txt --prerelease --latest=false
           mkdir verify
           gh release download "$tag" --dir verify
           (cd verify && sha256sum -c SHA256SUMS.txt)
