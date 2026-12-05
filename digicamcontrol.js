@@ -11,7 +11,7 @@ const request = async (query, timeout = 2000) => {
 }
 const command = async params => {
   const text = (await (await request('/?' + new URLSearchParams(params))).text()).trim()
-  if (text !== 'OK') throw new Error('digiCamControl rejected the command')
+  if (text !== 'OK') throw new Error(`digiCamControl rejected the command: ${text.slice(0, 300)}`)
 }
 async function available() {
   try { await request('/session.json', 1000); return true } catch { return false }
@@ -39,12 +39,16 @@ function createDigiCamControl(frame, lost) {
     if (busy) throw new Error('Camera is busy')
     busy = true
     const resume = on
+    let step = 'pause live view', triggered = false
     try {
       await live(false)
+      step = 'prepare capture folder'
       const dir = path.join(root, randomUUID()); await fs.mkdir(dir, { recursive: true })
       await command({ slc: 'set', param1: 'session.folder', param2: dir })
       // Never repeat this command, even when its HTTP response is lost.
+      step = 'send capture'; triggered = true
       await command({ slc: 'capture', param1: '', param2: '' })
+      step = 'receive JPEG'
       const end = Date.now() + 20000; let previous = '', seen = 0
       while (Date.now() < end) {
         const name = (await (await request('/?' + new URLSearchParams({ slc: 'get', param1: 'lastcaptured', param2: '' }))).text()).trim()
@@ -62,6 +66,8 @@ function createDigiCamControl(frame, lost) {
         await sleep(300)
       }
       throw new Error('Timed out waiting for a complete new JPEG; inspect digiCamControl before another shot')
+    } catch (e) {
+      throw new Error(`digiCamControl ${step}: ${e.message}.${triggered ? ' The shutter may have fired; check the camera and files before retrying.' : ' No shutter was sent.'}`)
     } finally { busy = false; if (resume && !stopped) await live(true).catch(() => {}) }
   }
   async function close() { await live(false); stopped = true }

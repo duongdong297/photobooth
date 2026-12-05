@@ -9,6 +9,10 @@ import electron from 'electron'
 const root = path.resolve(import.meta.dirname, '..'), tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'dcc-gui-'))
 const profile = path.join(tmp, 'profile'), output = path.join(tmp, 'photos'), demo = process.argv[2] || tmp
 await fs.mkdir(demo, { recursive: true })
+const recovery = path.join(profile, 'camera-recovery')
+await fs.mkdir(recovery, { recursive: true })
+await fs.writeFile(path.join(recovery, 'SESSION'), 'old session')
+await fs.writeFile(path.join(recovery, 'UNCERTAIN'), 'old uncertainty')
 const source = await fs.readFile(path.join(root, 'test/portrait.jpg')), expected = []
 let folder = '', shots = 0
 const server = http.createServer(async (req, res) => {
@@ -44,15 +48,22 @@ try {
   await until(`screen() === 'attract' && video.videoWidth > 0`)
   await evaluate(`booth.saveSettings({ ...settings, cameraId: 'tether:digicamcontrol', outputDir: ${JSON.stringify(output)}, eventName: 'DCC fake', templateId: 'builtin:classic-strip', countdown: 0, betweenShots: 0, noBlink: false, enhance: false, autoPrint: false }).then(s => { settings = s; return applySettings() })`)
   await until(`Camera.controlled() && video.videoWidth > 0`)
+  await evaluate('requestSettings()'); await until(`document.querySelector('#settings').open`)
+  await evaluate(`showSection('Camera')`); await until(`!document.querySelector('#testShot').hidden`)
+  await evaluate(`document.querySelector('#testShot').click()`)
+  await until(`document.querySelector('#cameraInfo').textContent.startsWith('Test shot:')`, 30000)
+  assert.equal(shots, 1, 'Test shot triggers exactly once despite old markers')
+  await evaluate(`document.querySelector('#settings').close()`)
   await evaluate(`document.querySelector('#attract').click()`)
   await until(`screen() === 'review'`, 45000); await evaluate('current.saved')
-  assert.equal(shots, 4, 'one trigger per photo')
-  const files = (await fs.readdir(output, { recursive: true })).filter(f => f.endsWith('.jpg'))
+  assert.equal(shots, 5, 'one Test shot plus four session triggers')
+  const files = (await fs.readdir(output, { recursive: true })).filter(f => f.endsWith('.jpg') && !f.split(path.sep).includes('.camera-recovery'))
   assert.equal(files.length, 5, 'four originals plus composite')
-  const originals = files.filter(f => /_[1-4]\.jpg$/.test(f)).sort(); assert.equal(originals.length, 4)
-  for (let i = 0; i < 4; i++) assert.deepEqual(await fs.readFile(path.join(output, originals[i])), expected[i])
+  const originals = files.filter(f => /^[1-4]\.jpg$/.test(path.basename(f))).sort(); assert.equal(originals.length, 4)
+  for (let i = 0; i < 4; i++) assert.deepEqual(await fs.readFile(path.join(output, originals[i])), expected[i + 1])
   await fs.writeFile(path.join(demo, 'dcc-review.png'), Buffer.from((await cdp('Page.captureScreenshot', { format: 'png' })).data, 'base64'))
-  console.log('DCC fake HTTP GUI: four triggers, four byte-identical originals and composite ok')
+  assert.deepEqual(await Promise.all(['SESSION', 'UNCERTAIN'].map(n => fs.readFile(path.join(recovery, n), 'utf8'))), ['old session', 'old uncertainty'])
+  console.log('DCC fake HTTP GUI: stale markers, Test shot, four originals and composite ok')
 } finally {
   ws?.close(); if (proc.exitCode === null) { proc.kill(); await once(proc, 'exit').catch(() => {}) }
   server.closeAllConnections(); await new Promise(r => server.close(r)); await fs.rm(tmp, { recursive: true, force: true })

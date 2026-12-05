@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('booth', {
   pickImage: () => ipcRenderer.invoke('image:pick'),
   confirm: message => ipcRenderer.invoke('confirm', message),
   savePhoto: (name, data) => ipcRenderer.invoke('photo:save', name, data),
+  beginPhotoSession: (stamp, shots) => ipcRenderer.invoke('photo:begin-session', stamp, shots),
   listPrinters: () => ipcRenderer.invoke('printers:list'),
   print: (file, widthIn, heightIn) => ipcRenderer.invoke('print', file, widthIn, heightIn),
   chooseFolder: () => ipcRenderer.invoke('dialog:folder'),

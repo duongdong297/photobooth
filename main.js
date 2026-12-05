@@ -154,8 +154,9 @@ ipcMain.handle('images:list', async (_e, kind) => {
   const s = await readSettings(), own = kind === 'own'
   const dir = own ? s.attractOwn && (await Events.dir(s)) : ['stickerDir', 'backgroundDir', 'swapDir', 'attractDir'].includes(kind) && s[kind]
   if (!dir) return []
-  const names = (await fs.readdir(dir, { withFileTypes: true }).catch(() => [])).filter(f => f.isFile() && (own ? /^\d{8}-\d{6}(?:-[0-9a-f-]{36})?\.jpg$/i : /\.(png|webp|gif|jpe?g)$/i).test(f.name)).map(f => f.name).sort()
-  return Promise.all((own ? names.reverse().slice(0, 12) : names.slice(0, 60)).map(f => dataUrl(path.join(dir, f))))
+  if (own) return Promise.all((await require('./session-files').listOwn(dir)).map(dataUrl))
+  const names = (await fs.readdir(dir, { withFileTypes: true }).catch(() => [])).filter(f => f.isFile() && /\.(png|webp|gif|jpe?g)$/i.test(f.name)).map(f => f.name).sort()
+  return Promise.all(names.slice(0, 60).map(f => dataUrl(path.join(dir, f))))
 })
 // The active event's .cube colour presets (extra looks, see fx.js), as text. A 65-point table is about 8 MB of it.
 ipcMain.handle('luts:list', async () => {
@@ -185,7 +186,7 @@ ipcMain.handle('camera:recovery-confirm', async () => {
   if (!Cameras.canReconcile()) throw new Error('Disconnect and reconnect the selected camera first')
   const r = await dialog.showMessageBox(win, {
     type: 'warning', message: 'Confirm camera recovery',
-    detail: 'Only continue after checking both recovery folders, the event Originals folder, and the camera for the earlier photo and pending transfers. This app detects USB reconnection but cannot verify a power cycle or distinguish bodies of the same model. Confirm you powered off and reconnected the same physical camera. Earlier files and a copy of the lock will be kept. New ambiguous events can still block capture.',
+    detail: 'Only continue after checking both recovery folders, the event session and Originals folders, and the camera for the earlier photo and pending transfers. This app detects USB reconnection but cannot verify a power cycle or distinguish bodies of the same model. Confirm you powered off and reconnected the same physical camera. Earlier files and a copy of the lock will be kept. New ambiguous events can still block capture.',
     checkboxLabel: 'I checked the outcome and powered off and reconnected the same camera', checkboxChecked: false,
     buttons: ['Continue', 'Cancel'], defaultId: 1, cancelId: 1
   })
@@ -195,7 +196,8 @@ ipcMain.handle('camera:recovery-confirm', async () => {
 ipcMain.handle('camera:shoot', async () => Cameras.shoot((await readSettings()).outputDir))
 ipcMain.handle('camera:ack', async (_e, id, file) => {
   const settings = await readSettings()
-  return Cameras.ack(id, file, path.join(await Events.dir(settings, false), 'Originals'), settings.outputDir)
+  const originalDir = sessionFiles.originalDir(file) || path.join(await Events.dir(settings, false), 'Originals')
+  return Cameras.ack(id, file, originalDir, settings.outputDir)
 })
 ipcMain.handle('camera:focus', () => Cameras.focus())
 ipcMain.handle('camera:live', (_e, on) => Cameras.live(!!on))
@@ -257,9 +259,15 @@ ipcMain.handle('confirm', async (_e, message) => {
   const r = await dialog.showMessageBox(win, { type: 'question', message, buttons: ['OK', 'Cancel'], defaultId: 0, cancelId: 1 })
   return r.response === 0
 })
+const sessionFiles = require('./session-files').createSessionFiles()
+ipcMain.handle('photo:begin-session', async (_e, stamp, shots) => {
+  await sessionFiles.begin(await Events.dir(await readSettings()), stamp, shots)
+})
 ipcMain.handle('photo:save', async (_e, name, data) => {
   // Filed by type inside the event's folder: the finished layouts on top, the rest in folders of their own.
   name = path.basename(name)
+  const sessionFile = sessionFiles.target(name)
+  if (sessionFile) { await sessionFiles.write(sessionFile, Buffer.from(data)); return sessionFile }
   const kind = /_print\.\w+$/.test(name) ? 'Prints' : /_\d+\.\w+$/.test(name) ? 'Originals' : /\.(mp4|webm)$/.test(name) ? 'Videos' : ''
   const dir = path.join(await Events.dir(await readSettings()), kind)
   await fs.mkdir(dir, { recursive: true })

@@ -252,3 +252,5 @@ require('./test/camera-recovery.test.js')().catch(e => { console.error(e); proce
   assert.equal(result.status, 0, result.stderr || result.stdout || String(result.error))
   console.log(result.stdout.trim())
 }
+
+require('./test/session-files.test.js')().catch(e => { console.error(e); process.exitCode = 1 })
