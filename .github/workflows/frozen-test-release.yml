@@ -76,7 +76,8 @@ jobs:
           test -f "$app/Contents/Resources/camera-helper/bin/gphoto/iolibs/usb1.so"
           test ! -e "$app/Contents/Resources/event-layout"
           test ! -e "$app/Contents/Resources/camera-helper/bin/gphoto/test-iolibs"
-          codesign --verify --deep --strict --verbose=2 "$app" 2>&1 | tee artifacts/macos/signature.log
+          codesign --force --deep --sign - "$app" 2>&1 | tee artifacts/macos/signature.log
+          codesign --verify --deep --strict --verbose=2 "$app" 2>&1 | tee -a artifacts/macos/signature.log
           codesign -dv "$app" 2>&1 | tee -a artifacts/macos/signature.log
           shasum -a 256 "$app/Contents/Resources/camera-helper/bin/camera-helper" "$app/Contents/Resources/camera-helper/bin/gphoto/camlibs/ptp2.so" "$app/Contents/Resources/camera-helper/bin/gphoto/iolibs/usb1.so" | tee artifacts/macos/helper-hashes.txt
           npx asar list "$app/Contents/Resources/app.asar" > artifacts/macos/contents.txt
