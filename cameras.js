@@ -104,8 +104,7 @@ async function lost() {
   w.ready = false
   if (challenge?.owner === w) challenge.lossObserved = true
   generation++
-  uncertain = true
-  await recovery.begin().catch(() => {})
+  if (!w.digi) { uncertain = true; await recovery.begin().catch(() => {}) }
   if (want !== w) return
   w.state('lost')
   if (w.digi) { await w.digi.close().catch(() => {}); return }
@@ -138,15 +137,15 @@ async function open(id, frame, state) {
   await close()
   if (!id.startsWith('tether:')) throw new Error('camera not found')
   const epoch = generation
-  const claimed = await recovery.claim()
-  if (!claimed || await recovery.hasUncertain()) uncertain = true
+  const isDigi = id === 'tether:digicamcontrol' && process.platform === 'win32'
+  const claimed = isDigi ? false : await recovery.claim()
+  if (!isDigi && (!claimed || await recovery.hasUncertain())) uncertain = true
   if (epoch !== generation) throw new Error('Camera connection was canceled')
   let digi
-  if (id === 'tether:digicamcontrol' && process.platform === 'win32') {
+  if (isDigi) {
     digi = DigiCamControl.createDigiCamControl(frame, lost)
     try { await digi.live(true) } catch (e) {
       await digi.close().catch(() => {})
-      if (claimed && !uncertain && epoch === generation && !(await recovery.hasUncertain())) await recovery.clearSession().catch(() => { uncertain = true })
       throw new Error(`Enable digiCamControl live view failed: ${e.message}`)
     }
   } else {
@@ -165,30 +164,28 @@ async function close() {
   const owner = want; want = null
   challenge = null
   if (taking) {
-    uncertain = true
-    await recovery.begin().catch(() => {})
-    helper?.kill('SIGKILL')
+    if (!owner.digi) { uncertain = true; await recovery.begin().catch(() => {}); helper?.kill('SIGKILL') }
     return
   }
   closing = (async () => {
     try {
       if (owner.digi) await owner.digi.close(); else await call('close')
-      if (!uncertain) await recovery.clearSession()
-    } catch { uncertain = true }
+      if (!owner.digi && !uncertain) await recovery.clearSession()
+    } catch { if (!owner.digi) uncertain = true }
   })()
   try { await closing } finally { closing = null }
 }
 
 async function shoot(outputDir) {
   if (taking) throw Object.assign(new Error('Camera is busy.'), { code: 'DEVICE_BUSY' })
-  if (uncertain) throw Object.assign(new Error('The previous shutter outcome is unknown; reconcile it before another capture.'), { code: 'CAPTURE_UNCERTAIN' })
+  if (uncertain && !want?.digi) throw Object.assign(new Error('The previous shutter outcome is unknown; reconcile it before another capture.'), { code: 'CAPTURE_UNCERTAIN' })
   if (!want?.ready) throw new Error('camera not connected')
   const owner = want, epoch = generation
   const canonTest = owner.id === 'tether:gphoto:Canon EOS 5D Mark III' || (owner.id === 'tether:sim' && process.env.BOOTH_CANON_TEST_SEQUENCE === '1')
   let paused = false
   taking = true
   try {
-    await recovery.begin() // survives a crash after the shutter is sent
+    if (!owner.digi) await recovery.begin() // survives a crash after the shutter is sent
     if (owner !== want || !owner.ready || epoch !== generation) throw new Error('Camera disconnected before shutter')
     if (canonTest) { await call('live', '0'); paused = true }
     const result = owner.digi ? await owner.digi.capture(recoveryRoot) : await call('shoot', '', owner.id === 'tether:gphoto:Canon EOS 5D Mark III' ? 60000 : TIMEOUT)
@@ -201,9 +198,10 @@ async function shoot(outputDir) {
     if (jpeg.length < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8 || jpeg.at(-2) !== 0xff || jpeg.at(-1) !== 0xd9) throw new Error('Incomplete camera JPEG transfer')
     const recoveryId = await recovery.stage(file, outputDir, jpeg, !!owner.digi)
     if (owner !== want || !owner.ready || epoch !== generation || (!owner.digi && helper !== proc)) throw new Error('Camera disconnected during transfer')
-    await recovery.resolved()
+    if (!owner.digi) await recovery.resolved()
     return { jpeg, recoveryId }
   } catch (error) {
+    if (owner.digi) throw error
     if (error.code === 'pre_shutter_unresolved' && error.proc === helper && owner === want && owner.ready && epoch === generation) {
       uncertain = true
       throw Object.assign(new Error(`No shutter was sent for this attempt. An earlier camera event still needs reconciliation. ${error.message}`), { code: 'CAPTURE_UNCERTAIN' })
@@ -224,7 +222,7 @@ async function shoot(outputDir) {
   }
 }
 const ack = (id, file, originalDir, outputDir) => recovery.ack(id, file, originalDir, outputDir)
-const recoveryStatus = () => ({ locked: uncertain, phase: !challenge ? 'idle' : !challenge.detached ? 'disconnect' : !want?.ready ? 'reconnect' : 'confirm' })
+const recoveryStatus = () => ({ locked: uncertain && !want?.digi, phase: !challenge ? 'idle' : !challenge.detached ? 'disconnect' : !want?.ready ? 'reconnect' : 'confirm' })
 function beginRecovery() {
   if (!uncertain || taking || !want?.ready) throw new Error('Select and connect the locked camera first')
   challenge = { owner: want, lossObserved: false, detached: false }
