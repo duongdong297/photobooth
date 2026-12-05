@@ -1,0 +1,46 @@
+name: Publish frozen Windows test
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  publish:
+    if: github.repository == 'duongdong297/photobooth' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'test/publish-frozen-windows'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Verify Windows smoke job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/actions/runs/47456259707" --jq .head_sha)" = cc1c2cae7511ee8c7cae04698881c65f592fe119
+          test "$(gh api "repos/$GH_REPO/actions/runs/47456259707/jobs" --jq '[.jobs[] | select(.name == "windows" and .conclusion == "success")] | length')" = 1
+      - uses: actions/download-artifact@v7
+        with:
+          name: frozen-windows-x64
+          path: installer
+          run-id: 47456259707
+          github-token: ${{ github.token }}
+      - name: Publish Windows test once
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=v0.5.0-frozen-test
+          if gh release view "$tag" >/dev/null 2>&1; then echo 'Release exists; refusing overwrite' >&2; exit 1; fi
+          existing=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq 'length')
+          if [ "$existing" -ne 0 ]; then echo 'Tag exists; refusing reuse' >&2; exit 1; fi
+          cd installer
+          mapfile -t files < <(find . -maxdepth 1 -type f -name 'Open-Photo-Booth-*-win-x64.exe')
+          if [ "${#files[@]}" -ne 1 ]; then echo 'Expected one installer' >&2; exit 1; fi
+          sha256sum "${files[0]#./}" > SHA256SUMS.txt
+          printf '%s\n' 'Experimental Windows x64 build from source f298ea72fbd16d7eaf12efa476a3966fdfd5074a.' 'Windows fake webcam and digiCamControl simulation passed; Canon and digiCamControl hardware on Windows have not been tested.' 'Start the local digiCamControl Web Server at 127.0.0.1:5513 and select digiCamControl service in Camera settings.' 'The macOS test app is available separately on the developer machine.' > notes.txt
+          gh release create "$tag" "${files[0]}" SHA256SUMS.txt --target f298ea72fbd16d7eaf12efa476a3966fdfd5074a --title 'Windows frozen test' --notes-file notes.txt --prerelease --latest=false
+          mkdir verify
+          gh release download "$tag" --dir verify
+          (cd verify && sha256sum -c SHA256SUMS.txt)
