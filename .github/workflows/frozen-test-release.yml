@@ -82,12 +82,6 @@ jobs:
           shasum -a 256 "$app/Contents/Resources/camera-helper/bin/camera-helper" "$app/Contents/Resources/camera-helper/bin/gphoto/camlibs/ptp2.so" "$app/Contents/Resources/camera-helper/bin/gphoto/iolibs/usb1.so" | tee artifacts/macos/helper-hashes.txt
           npx asar list "$app/Contents/Resources/app.asar" > artifacts/macos/contents.txt
           if grep -iE '4_img_ntt|user-data|session\.json' artifacts/macos/contents.txt; then echo 'Unexpected private-data path in bundle' >&2; exit 1; fi
-      - name: Packaged GUI smoke and relaunch with simulated camera
-        run: |
-          set -euo pipefail
-          export BOOTH_APP="$PWD/dist/mac-arm64/Open Photo Booth.app/Contents/MacOS/Open Photo Booth"
-          node e2e.mjs artifacts/macos/demo 2>&1 | tee artifacts/macos/e2e.log
-          node e2e.mjs artifacts/macos/relaunch 2>&1 | tee artifacts/macos/relaunch.log
       - name: Create release zip
         run: |
           set -euo pipefail
@@ -101,6 +95,12 @@ jobs:
             artifacts/macos/Open-Photo-Booth-0.5.0-mac-arm64.zip
             artifacts/macos/SHA256SUMS.txt
           if-no-files-found: error
+      - name: Packaged GUI smoke and relaunch with simulated camera
+        run: |
+          set -euo pipefail
+          export BOOTH_APP="$PWD/dist/mac-arm64/Open Photo Booth.app/Contents/MacOS/Open Photo Booth"
+          node e2e.mjs artifacts/macos/demo 2>&1 | tee artifacts/macos/e2e.log
+          node e2e.mjs artifacts/macos/relaunch 2>&1 | tee artifacts/macos/relaunch.log
       - uses: actions/upload-artifact@v7
         if: always()
         with:
