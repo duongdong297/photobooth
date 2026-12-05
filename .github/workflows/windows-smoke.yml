@@ -23,6 +23,11 @@ jobs:
         run: npm run test:digicamcontrol
       - name: Build runtime components
         run: npm run build
+      - name: Test digiCamControl GUI with old recovery markers
+        shell: pwsh
+        run: |
+          node test/digicamcontrol.e2e.mjs artifacts/windows-smoke/dcc 2>&1 | Tee-Object -FilePath artifacts/windows-smoke/dcc-gui.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build Windows x64 unpacked app
         shell: pwsh
         run: |

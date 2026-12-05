@@ -8,13 +8,14 @@ const { EventEmitter } = require('node:events')
 const child = require('node:child_process')
 const tmp = path.join(os.tmpdir(), `dcc-test-${process.pid}`)
 const jpeg = n => Buffer.from([255, 216, n, 255, 217])
-let folder, shots = 0, frames = 0, hanging = false, noFile = false, failLive = true
+let folder, shots = 0, frames = 0, hanging = false, noFile = false, failLive = true, failSet = false
 const dirs = []
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://127.0.0.1'), slc = u.searchParams.get('slc')
   if (u.pathname === '/session.json') return res.end('{}')
   if (u.pathname === '/liveview.jpg') return res.end(jpeg(0))
   if (u.searchParams.get('CMD') === 'LiveViewWnd_Show' && failLive) { res.statusCode = 503; return res.end('unavailable') }
+  if (slc === 'set' && failSet) { res.statusCode = 503; return res.end('unavailable') }
   if (slc === 'set') { folder = u.searchParams.get('param2'); dirs.push(folder); return res.end('OK') }
   if (slc === 'capture') {
     shots++
@@ -43,8 +44,14 @@ async function run() {
     await assert.rejects(Cameras.open('tether:digicamcontrol', () => {}, () => {}), /503/)
     await assert.rejects(fs.stat(path.join(tmp, 'profile/camera-recovery/SESSION')), { code: 'ENOENT' }, 'failed open does not lock a new session')
     failLive = false
+    const recovery = path.join(tmp, 'profile/camera-recovery')
+    await fs.mkdir(recovery, { recursive: true })
+    await fs.writeFile(path.join(recovery, 'SESSION'), 'old session')
+    await fs.writeFile(path.join(recovery, 'UNCERTAIN'), 'old uncertainty')
     await Cameras.open('tether:digicamcontrol', () => { frames++ }, () => {})
     await new Promise(r => setTimeout(r, 250)); assert.ok(frames > 0, 'live JPEG delivered')
+    assert.equal(Cameras.recoveryStatus().locked, false, 'old helper markers must not lock digiCamControl')
+    assert.deepEqual(await Promise.all(['SESSION', 'UNCERTAIN'].map(n => fs.readFile(path.join(recovery, n), 'utf8'))), ['old session', 'old uncertainty'])
     for (let i = 1; i <= 4; i++) {
       const result = await Cameras.shoot(output)
       assert.deepEqual(Buffer.from(result.jpeg), jpeg(i), 'original bytes unchanged')
@@ -57,17 +64,25 @@ async function run() {
     const concurrent = Cameras.shoot(output)
     await assert.rejects(Cameras.shoot(output), e => e.code === 'DEVICE_BUSY')
     await concurrent; assert.equal(shots, 5, 'overlapping requests trigger only once')
-    hanging = true
-    await assert.rejects(Cameras.shoot(output), e => e.code === 'CAPTURE_UNCERTAIN')
-    await assert.rejects(Cameras.shoot(output), e => e.code === 'CAPTURE_UNCERTAIN')
-    assert.equal(shots, 6, 'timeout does not retry or trigger again')
+    failSet = true
+    await assert.rejects(Cameras.shoot(output), /prepare capture folder:.*503.*No shutter was sent/)
+    assert.equal(shots, 5, 'folder failure does not trigger')
+    failSet = false; hanging = true
+    await assert.rejects(Cameras.shoot(output), /send capture:.*may have fired/)
+    assert.equal(shots, 6, 'timeout does not retry')
+    assert.equal(Cameras.recoveryStatus().locked, false)
+    hanging = false
+    const after = await Cameras.shoot(output)
+    assert.deepEqual(Buffer.from(after.jpeg), jpeg(7))
+    assert.equal(shots, 7, 'explicit later attempt triggers once')
     await Cameras.close()
-    hanging = false; noFile = true
+    assert.deepEqual(await Promise.all(['SESSION', 'UNCERTAIN'].map(n => fs.readFile(path.join(recovery, n), 'utf8'))), ['old session', 'old uncertainty'], 'old markers remain unchanged')
+    noFile = true
     const direct = require('../digicamcontrol').createDigiCamControl(() => {}, () => {})
     await assert.rejects(direct.capture(path.join(tmp, 'stale')), /Timed out waiting/)
-    assert.equal(shots, 7, 'stale lastcaptured is not attributed to the new shot and is not retried')
+    assert.equal(shots, 8, 'stale lastcaptured is not attributed to the new shot and is not retried')
     await direct.close()
-    console.log('digiCamControl fake HTTP: live, four originals, unique folders, uncertain timeout/no retry ok')
+    console.log('digiCamControl fake HTTP: live, four originals, unique folders, stale markers, step errors, timeout/no auto retry and manual retry ok')
   } finally {
     Object.defineProperty(process, 'platform', originalPlatform); Module._load = originalLoad; child.spawn = originalSpawn
     server.closeAllConnections(); await new Promise(r => server.close(r)); await fs.rm(tmp, { recursive: true, force: true })
